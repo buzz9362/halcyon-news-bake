@@ -516,5 +516,63 @@ class Roster(unittest.TestCase):
                 self.assertEqual(cs.validate_roster(json.load(fh)), [], n)
 
 
+class AllowScripts(unittest.TestCase):
+    """Dec 10: roster "allowScripts": ["Devanagari"] keeps Devanagari in episode t/d and show desc only."""
+    HI = "बॉलीवुड ख़बरें १२। ꣲ᳐"
+
+    def _feeds(self, r):
+        return {s["feedUrl"]: feed(item(title="Ep %s %s" % (s["id"], self.HI), desc="Talk %s about films" % self.HI))
+                for s in r["shows"]}
+
+    def _snap(self, r):
+        shows, _, _ = cs.collect(r, 20, NOW, fetcher=self._feeds(r).__getitem__, log=lambda *_: None)
+        return cs.snapshot_for(r, "en", shows, NOW)
+
+    def test_allowed_with_field(self):
+        r = roster(); r["allowScripts"] = ["Devanagari"]
+        self.assertEqual(cs.validate_roster(r), [])
+        snap = self._snap(r)
+        e = snap["shows"][0]["episodes"][0]
+        self.assertIn(self.HI, e["t"])
+        self.assertIn(self.HI, e["d"])
+        self.assertEqual(cs.gate(snap, r, "en"), [])
+        s = dict(r["shows"][0], desc="A weekly Bollywood show %s with reviews" % self.HI)
+        self.assertIn(self.HI, cs.build_show(s, [e], allow=("Devanagari",))["desc"])
+
+    def test_refused_without_field(self):
+        r = roster()
+        snap = self._snap(r)
+        e = snap["shows"][0]["episodes"][0]
+        self.assertFalse(cs.non_latin_letters(e["t"]) or cs.non_latin_letters(e["d"]))
+        self.assertNotIn("१", e["t"])  # Devanagari digits go too
+        self.assertEqual(cs.gate(snap, r, "en"), [])
+        # the same Devanagari text injected into a roster without the field is refused by the gate
+        ra = copy.deepcopy(r); ra["allowScripts"] = ["Devanagari"]
+        dsnap = self._snap(ra)
+        self.assertTrue(cs.gate(dsnap, r, "en"))
+        bad = copy.deepcopy(snap); bad["shows"][0]["desc"] = "Weekly talk %s show" % self.HI
+        self.assertTrue(cs.gate(bad, r, "en"))
+
+    def test_title_and_publisher_still_refused(self):
+        r = roster(); r["allowScripts"] = ["Devanagari"]
+        snap = self._snap(r)
+        for k in ("title", "publisher"):
+            bad = copy.deepcopy(snap); bad["shows"][0][k] = "Show " + self.HI
+            self.assertTrue([x for x in cs.gate(bad, r, "en") if "non-Latin " + k in x], k)
+            r2 = copy.deepcopy(r); r2["shows"][0][k] = "Show " + self.HI
+            self.assertTrue([x for x in cs.validate_roster(r2) if "non-Latin letters in " + k in x], k)
+
+    def test_other_scripts_still_refused_with_field(self):
+        r = roster(); r["allowScripts"] = ["Devanagari"]
+        self.assertEqual(cs.latin_only("Ep 방탄 با", ("Devanagari",)), "Ep")
+        bad = copy.deepcopy(self._snap(r)); bad["shows"][0]["episodes"][0]["d"] = "Talk 방탄"
+        self.assertTrue(cs.gate(bad, r, "en"))
+
+    def test_bad_field_values_refused(self):
+        for v in (["Hangul"], "Devanagari", [], ["Devanagari", 1]):
+            r = roster(); r["allowScripts"] = v
+            self.assertTrue(cs.validate_roster(r), v)
+
+
 if __name__ == "__main__":
     unittest.main()

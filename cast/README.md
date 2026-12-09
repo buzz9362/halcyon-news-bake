@@ -51,7 +51,8 @@ previous one stays live, exit code 1):
   never stored in the roster;
 - ids unique, all in the roster, none disabled; at least 60 percent of the language's roster shows;
 - at least one episode per show;
-- no email, phone, @handle or link in any title or description; no non-Latin letters.
+- no email, phone, @handle or link in any title or description; no non-Latin letters (see
+  `allowScripts` below for the one exception).
 - each show carries `desc`: the channel description (description, else itunes:summary, else
   itunes:subtitle), cleaned the same way, at most 300 chars, `""` when missing or under 20 chars.
   A roster show may set its own `desc`, which wins over the feed.
@@ -69,6 +70,11 @@ episode tier.
 `appleId` (positive integer): the Apple Podcasts collectionId, matched by feed URL; never shipped.
 `artUrlPublisher` (https or empty): the publisher's original cover, kept for reference; never shipped.
 `artUrl` is the Apple artwork (`.../600x600bb.jpg`, the app requests 200, 400 or 600 px) when `appleId` is set, else the publisher cover.
+`allowScripts` (optional, top level, e.g. `["Devanagari"]` for Bollywood Today; `Devanagari` is the
+only valid value): the cleaner keeps and the gate accepts that script's letters, marks, digits and
+punctuation (U+0900 to U+097F, U+A8E0 to U+A8FF, U+1CD0 to U+1CFF) in episode `t`, episode `d` and
+show `desc`. Show `title` and `publisher` stay Latin-only always (romanize, keep the original in
+`titleOriginal`). Without the field the Latin-only rule is unchanged.
 
 ## Takedown (a publisher asks, or a show turns explicit or off topic)
 

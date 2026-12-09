@@ -116,6 +116,27 @@ def is_latin_letter(ch: str) -> bool:
         return False
 
 
+# Scripts a roster may allow beside Latin (top-level "allowScripts") in episode t/d and show desc.
+# Show title and publisher stay Latin-only always. Letters, marks, digits and punctuation of the
+# listed blocks are kept; everything else follows the Latin rule unchanged.
+SCRIPT_RANGES = {
+    "Devanagari": ((0x0900, 0x097F), (0xA8E0, 0xA8FF), (0x1CD0, 0x1CFF)),  # Devanagari, Extended, Vedic Extensions
+}
+
+
+def roster_allow(roster: dict | None) -> tuple:
+    """The roster's allowed extra scripts (known names only; validate_roster refuses unknown ones)."""
+    v = (roster or {}).get("allowScripts") or ()
+    return tuple(sorted(x for x in v if isinstance(x, str) and x in SCRIPT_RANGES)) if isinstance(v, list) else ()
+
+
+def in_allowed_script(ch: str, allow=()) -> bool:
+    if not allow:
+        return False
+    o = ord(ch)
+    return any(a <= o <= b for sc in allow for a, b in SCRIPT_RANGES.get(sc, ()))
+
+
 def _non_latin_punct(ch: str) -> bool:
     o = ord(ch)
     # CJK symbols and brackets, kana/hangul compatibility, CJK compat forms, halfwidth/fullwidth forms
@@ -123,12 +144,13 @@ def _non_latin_punct(ch: str) -> bool:
         or (0xFE30 <= o <= 0xFE4F) or (0xFF00 <= o <= 0xFFEF) or (0xA000 <= o <= 0xABFF)
 
 
-def non_latin_letters(s: str) -> list[str]:
-    return [ch for ch in s if unicodedata.category(ch).startswith("L") and not is_latin_letter(ch)]
+def non_latin_letters(s: str, allow=()) -> list[str]:
+    return [ch for ch in s if unicodedata.category(ch).startswith("L") and not is_latin_letter(ch)
+            and not in_allowed_script(ch, allow)]
 
 
-def latin_only(s: str) -> str:
-    """Removes letters outside the Latin script, their combining marks and their punctuation."""
+def latin_only(s: str, allow=()) -> str:
+    """Removes letters outside the Latin script (and the `allow` scripts), their combining marks and their punctuation."""
     out = []
     dropped_prev = False
     for ch in s:
@@ -136,7 +158,9 @@ def latin_only(s: str) -> str:
         if 0xFF01 <= o <= 0xFF5E:  # fullwidth ASCII becomes plain ASCII
             ch = chr(o - 0xFEE0)
         cat = unicodedata.category(ch)
-        if cat.startswith("L"):
+        if in_allowed_script(ch, allow):
+            keep = True
+        elif cat.startswith("L"):
             keep = is_latin_letter(ch)
         elif cat.startswith("M"):
             keep = not dropped_prev
@@ -228,8 +252,8 @@ def clip_words(s: str, n: int = DESC_MAX) -> str:
     return cut.rstrip(" ,;:-|.") + "…"
 
 
-def clean_title(raw: str | None) -> str:
-    return latin_only(scrub_pii(plain_text(raw)))
+def clean_title(raw: str | None, allow=()) -> str:
+    return latin_only(scrub_pii(plain_text(raw)), allow)
 
 
 # Host boilerplate that carries no episode information (and mostly links, which the scrub removes anyway)
@@ -238,17 +262,17 @@ _BOILER = re.compile(r"(?i)(hosted on acast\.?\s*see acast\.com/privacy[^.]*\.?|
                      r"|listen ad-free[^.]*\.?|privacy policy:?|learn more about your ad choices\.?[^.]*\.?)")
 
 
-def clean_desc(raw: str | None) -> str:
-    return clip_words(latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True)))
+def clean_desc(raw: str | None, allow=()) -> str:
+    return clip_words(latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True), allow))
 
 
 SHOW_DESC_MAX = 300
 SHOW_DESC_MIN = 20
 
 
-def clean_show_desc(raw: str | None) -> str:
+def clean_show_desc(raw: str | None, allow=()) -> str:
     """Channel description for the show page: same hygiene as episode text, 300 chars, "" when too thin."""
-    t = latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True))
+    t = latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True), allow)
     if len(t) < SHOW_DESC_MIN:
         return ""
     return clip_words(t, SHOW_DESC_MAX)
@@ -448,13 +472,13 @@ def _audio_enclosure(encs: list[dict]) -> str:
     return ""
 
 
-def episodes_from_feed(feed: dict, max_eps: int, now_ms: int, report: list | None = None) -> list[dict]:
+def episodes_from_feed(feed: dict, max_eps: int, now_ms: int, report: list | None = None, allow=()) -> list[dict]:
     eps, seen_g, seen_u = [], set(), set()
     for order, it in enumerate(feed["items"]):
         u = https_url(_audio_enclosure(it.get("enclosures") or []))
         if not u:
             continue
-        t = clean_title(it.get("title"))
+        t = clean_title(it.get("title"), allow)
         if len(t) < MIN_TITLE:
             continue
         ms = parse_date_ms(it.get("pub"))
@@ -464,7 +488,7 @@ def episodes_from_feed(feed: dict, max_eps: int, now_ms: int, report: list | Non
         if g in seen_g or u in seen_u:
             continue
         seen_g.add(g); seen_u.add(u)
-        ep = {"g": g[:300], "t": t, "d": clean_desc(it.get("desc")), "u": u, "ms": ms, "s": parse_duration(it.get("dur"))}
+        ep = {"g": g[:300], "t": t, "d": clean_desc(it.get("desc"), allow), "u": u, "ms": ms, "s": parse_duration(it.get("dur"))}
         # owner ruling Dec 10: explicit items stay and carry an E mark; the key is omitted when false (smaller file)
         if _truthy_explicit(it.get("explicit")):
             ep["explicit"] = True
@@ -511,6 +535,10 @@ def validate_roster(doc: dict) -> list[str]:
         errs.append("schema must be 1")
     if not isinstance(doc.get("app"), str) or not ID_RE.match(doc.get("app") or ""):
         errs.append("bad app slug")
+    if "allowScripts" in doc:
+        al = doc["allowScripts"]
+        if not isinstance(al, list) or not al or any(not isinstance(x, str) or x not in SCRIPT_RANGES for x in al):
+            errs.append("allowScripts must be a non-empty list of %s" % ", ".join(sorted(SCRIPT_RANGES)))
     shows = doc.get("shows")
     if not isinstance(shows, list) or not shows:
         return errs + ["no shows"]
@@ -603,6 +631,7 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
          tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP) -> list[str]:
     """Returns the reasons this language file must not ship; empty = pass."""
     errs = []
+    allow = roster_allow(roster)  # extra scripts for episode t/d and show desc; title and publisher stay Latin
     try:
         body = to_bytes(snapshot)
         if json.loads(body.decode("utf-8")) != snapshot:
@@ -654,7 +683,7 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
             errs.append("%s: desc not a string of at most %d chars" % (sid, SHOW_DESC_MAX))
             continue
         for k in ("title", "publisher", "desc"):
-            if non_latin_letters(s[k]):
+            if non_latin_letters(s[k], allow if k == "desc" else ()):
                 errs.append("%s: non-Latin %s" % (sid, k))
             if pii_hits(s[k]):
                 errs.append("%s: PII in %s %r" % (sid, k, pii_hits(s[k])))
@@ -672,7 +701,7 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
             if len(e["t"]) < MIN_TITLE or len(e["d"]) > DESC_MAX:
                 errs.append("%s: title/desc length" % sid)
             for k in ("t", "d"):
-                if non_latin_letters(e[k]):
+                if non_latin_letters(e[k], allow):
                     errs.append("%s: non-Latin letters in %s %r" % (sid, k, e[k][:40]))
                 if pii_hits(e[k]):
                     errs.append("%s: PII in %s %r" % (sid, k, pii_hits(e[k])))
@@ -684,9 +713,9 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
     return errs
 
 
-def build_show(s: dict, eps: list[dict], feed_desc: str = "", explicit: bool = False) -> dict:
+def build_show(s: dict, eps: list[dict], feed_desc: str = "", explicit: bool = False, allow=()) -> dict:
     # a roster "desc" override wins over the feed's channel description
-    desc = clean_show_desc(s["desc"]) if isinstance(s.get("desc"), str) else feed_desc
+    desc = clean_show_desc(s["desc"], allow) if isinstance(s.get("desc"), str) else feed_desc
     out = {"id": s["id"], "title": tidy(s["title"]), "publisher": tidy(s["publisher"]), "lang": s["lang"], "desc": desc,
            "feedUrl": s["feedUrl"], "link": s.get("link") or "", "artUrl": s.get("artUrl") or "",
            "le": max((e["ms"] for e in eps), default=0), "episodes": eps}
@@ -704,6 +733,7 @@ def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: 
     state = state if state is not None else {"schema": 1, "shows": {}}
     st = state.setdefault("shows", {})
     todo = [s for s in roster["shows"] if s["id"] not in set(disabled)]
+    allow = roster_allow(roster)
 
     def one(s):
         try:
@@ -724,10 +754,10 @@ def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: 
             is_explicit = _truthy_explicit(feed.get("explicit"))
             if is_explicit:
                 explicit.add(sid)
-            eps = episodes_from_feed(feed, max_eps, now_ms)
+            eps = episodes_from_feed(feed, max_eps, now_ms, allow=allow)
             rec.update({"failedSince": None, "lastOk": now_ms})
             if eps:
-                out[sid] = build_show(s, eps, clean_show_desc(feed.get("desc")), is_explicit)
+                out[sid] = build_show(s, eps, clean_show_desc(feed.get("desc"), allow), is_explicit, allow)
                 log("  ok   %-28s %2d eps (%s)%s" % (sid, len(eps), feed.get("parser"), " E" if is_explicit else ""))
             else:
                 log("  DROP %s: no playable episodes" % sid)
@@ -741,7 +771,7 @@ def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: 
             ps["desc"] = tidy(ps.get("desc") or "")
             # roster fields win so a rename or art change still lands during an outage
             # carried shows keep their previous desc (older snapshots had none)
-            ps.update({k: v for k, v in build_show(s, ps["episodes"], ps.get("desc") or "").items() if k != "episodes"})
+            ps.update({k: v for k, v in build_show(s, ps["episodes"], ps.get("desc") or "", allow=allow).items() if k != "episodes"})
             out[sid] = ps
             log("  CARRY %s: %s (failing since %s)" % (sid, err, dt.datetime.fromtimestamp(since / 1000, dt.timezone.utc).date()))
         else:
@@ -1093,6 +1123,38 @@ def selftest() -> int:
     ok = a0["artUrl"] == apple_art and "appleId" not in a0 and "artUrlPublisher" not in a0
     results.append(ok)
     print("%s %-34s %s" % ("PASS" if ok else "FAIL", "snapshot emits artUrl only", sorted(k for k in a0 if k.startswith("a"))))
+    # allowScripts: Devanagari kept in episode t/d and show desc only when the roster lists it
+    hi = "बॉलीवुड ख़बरें १२।"
+    dv_feed = _GOOD_FEED.replace(b"<title>Episode two</title>", ("<title>Episode two %s</title>" % hi).encode("utf-8"))         .replace(b"A weekly show", ("%s A weekly show" % hi).encode("utf-8"))
+    dr = copy.deepcopy(roster); dr["allowScripts"] = ["Devanagari"]
+    dsh, _, _ = collect(dr, 20, now, fetcher=lambda u: dv_feed, log=lambda *_: None)
+    dsnap = snapshot_for(dr, "en", dsh, now)
+    ok = hi in dsnap["shows"][0]["episodes"][0]["t"] and hi in dsnap["shows"][0]["desc"] and not gate(dsnap, dr, "en")
+    results.append(ok)
+    print("%s %-34s %r" % ("PASS" if ok else "FAIL", "allowScripts keeps Devanagari", dsnap["shows"][0]["episodes"][0]["t"]))
+    lsh, _, _ = collect(roster, 20, now, fetcher=lambda u: dv_feed, log=lambda *_: None)
+    # (letters and digits go; the danda is punctuation the Latin rule has always let through)
+    ok = lsh["a"]["episodes"][0]["t"].startswith("Episode two") and not non_latin_letters(lsh["a"]["episodes"][0]["t"]) \
+        and "१" not in lsh["a"]["episodes"][0]["t"] and not non_latin_letters(lsh["a"]["desc"])
+    results.append(ok)
+    print("%s %-34s %r" % ("PASS" if ok else "FAIL", "no allowScripts strips Devanagari", lsh["a"]["episodes"][0]["t"]))
+    check("Devanagari t without allowScripts", dsnap, False)
+    bad = copy.deepcopy(dsnap); bad["shows"][0]["title"] = "Show " + hi
+    errs = gate(bad, dr, "en"); ok = bool(errs); results.append(ok)
+    print("%s %-34s %s" % ("PASS" if ok else "FAIL", "Devanagari show title refused", errs[:1]))
+    for name, k, v in (("roster Devanagari title refused", "title", "Show " + hi),
+                       ("roster Devanagari publisher refused", "publisher", hi)):
+        r2 = copy.deepcopy(dr); r2["shows"][0][k] = v
+        errs = [e for e in validate_roster(r2) if e not in base_errs]
+        ok = bool(errs); results.append(ok)
+        print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, errs[:1]))
+    for name, v, want_ok in (("roster allowScripts Devanagari ok", ["Devanagari"], True),
+                             ("roster allowScripts unknown script", ["Hangul"], False),
+                             ("roster allowScripts not a list", "Devanagari", False)):
+        r2 = copy.deepcopy(roster); r2["allowScripts"] = v
+        errs = [e for e in validate_roster(r2) if e not in base_errs]
+        ok = (not errs) == want_ok; results.append(ok)
+        print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "accepted" if not errs else "rejected: " + errs[0][:70]))
     print("selftest: %d/%d" % (sum(results), len(results)))
     return 0 if all(results) else 1
 

@@ -3,5 +3,40 @@
     "enabled": true,
     "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
     "disabledShows": []
+  },
+  "bollywood-today": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "anime-brief": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "tinh-tu": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "hype-id": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "kpop-tropic": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "circuitly": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  },
+  "tickerly": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
   }
 }
