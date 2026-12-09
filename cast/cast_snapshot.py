@@ -1,0 +1,1124 @@
+"""Cast snapshot builder: roster -> per-language podcast snapshots for the news apps' cast tabs.
+
+Contract: App Market Submission/_catalog_state/round_2026-12-09_cast/DESIGN.md, sections 3.1 to 3.3.
+
+  python cast/cast_snapshot.py --roster cast/rosters/kpop-today.cast.json --out out/        # local files
+  python cast/cast_snapshot.py --roster cast/rosters/kpop-today.cast.json --publish          # R2
+  python cast/cast_snapshot.py --roster cast/rosters/kpop-today.cast.json --seed-dir DIR    # app assets
+  python cast/cast_snapshot.py --selftest
+
+Each language file passes its own gate before it is written or published. A language that fails
+keeps its previous file (the manifest keeps pointing at it) and the exit code is non-zero.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import sys
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+UA = "SoundicaCastSnapshot/1.0 (+https://soundica.app)"
+TIMEOUT_S = 20
+FEED_CAP = 3 * 1024 * 1024
+PARALLEL = 6
+ATTEMPTS = 2
+DEFAULT_EPISODES = 20       # episodes per show for the first DEFAULT_TOP shows of a language file
+DEFAULT_TAIL_EPISODES = 10  # episodes per show after that (owner ruling Dec 10: keeps the file bounded)
+DEFAULT_TOP = 30
+MAX_FILE_BYTES = 1_500_000  # uncompressed language file ceiling (owner ruling Dec 10)
+DESC_MAX = 180
+MIN_TITLE = 4
+MIN_SHARE = 0.60
+CARRY_DAYS = 14
+RETIRE_DAYS = 2
+DAY_MS = 86_400_000
+
+ID_RE = re.compile(r"^[a-z0-9-]{2,40}$")
+DATA_RE = re.compile(r"^[a-z]{2,3}\.[0-9a-f]{12}\.json$")
+AUDIO_EXT = re.compile(r"\.(mp3|m4a|aac|mp4a|ogg|oga|opus|wav|flac)(\?|$)", re.I)
+
+# ---------------------------------------------------------------- text hygiene
+
+_TAG = re.compile(r"<[^>]*>")
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f​-‏  ‪-‮⁠-⁤﻿]")
+_WS = re.compile(r"\s+")
+# PII patterns. URLs go first so an email-like "user@host" inside a URL is not split in two.
+PII_URL = re.compile(r"(?:https?://|www\.)[^\s<>\"')\]]+", re.I)
+PII_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+# "@ name" (space after the at sign) is a handle written to dodge link detection
+# (only a long single token, so "BTS @ Coachella" survives)
+PII_HANDLE = re.compile(r"(?<![\w.@])(?:@[A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?|@ [A-Za-z0-9_.]{12,})")
+_PHONE_CAND = re.compile(r"(?<![\w])\+?\(?\d[\d\s().-]{7,}\d(?![\w])")
+# Bare domains such as "patreon.com/show" are links too.
+PII_DOMAIN = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|fm|me|co|ly|ee|app|tv|link|bio|page|ke)(?:/[^\s]*)?\b", re.I)
+
+
+def _phone_spans(s: str):
+    out = []
+    for m in _PHONE_CAND.finditer(s):
+        digits = sum(ch.isdigit() for ch in m.group(0))
+        # 9 to 15 digits is a phone number; 8 or fewer is a date such as 2026.12.08 or a year range
+        if 9 <= digits <= 15:
+            out.append(m.span())
+    return out
+
+
+def pii_hits(s: str) -> list[str]:
+    """Detector used by the gate: every PII-looking run left in a text field."""
+    hits = []
+    for rx in (PII_URL, PII_EMAIL, PII_HANDLE, PII_DOMAIN):
+        hits += [m.group(0) for m in rx.finditer(s)]
+    hits += [s[a:b] for a, b in _phone_spans(s)]
+    return hits
+
+
+_MARK = "\x00"  # stands in for a removed token until the dangling-phrase pass has run
+_SENT_SPLIT = re.compile(r"(?<=[.!?\u2026])\s+")
+_ENDS_WITH_MARK = re.compile(r"\x00[\s\W]*$")
+MIN_TRIMMED = 20
+
+
+def scrub_pii(s: str, trim_dangling: bool = False) -> str:
+    s = PII_URL.sub(" " + _MARK + " ", s)
+    s = PII_EMAIL.sub(" " + _MARK + " ", s)
+    s = PII_HANDLE.sub(" " + _MARK + " ", s)
+    s = PII_DOMAIN.sub(" " + _MARK + " ", s)
+    for a, b in reversed(_phone_spans(s)):
+        s = s[:a] + " " + _MARK + " " + s[b:]
+    plain = tidy(s.replace(_MARK, " "))
+    if not trim_dangling or _MARK not in s:
+        return plain
+    # A sentence that ended in a removed token ("Mail us at <email>", "Follow us on <url>") is a
+    # dangling fragment: drop that sentence, unless the text would fall under MIN_TRIMMED chars.
+    kept = [seg for seg in _SENT_SPLIT.split(s) if not _ENDS_WITH_MARK.search(seg)]
+    trimmed = tidy(" ".join(kept).replace(_MARK, " "))
+    return trimmed if len(trimmed) >= MIN_TRIMMED else plain
+
+
+def is_latin_letter(ch: str) -> bool:
+    if ch in "ªº":  # Portuguese/Spanish ordinal indicators (1a, no)
+        return True
+    try:
+        return unicodedata.name(ch).startswith("LATIN")
+    except ValueError:
+        return False
+
+
+def _non_latin_punct(ch: str) -> bool:
+    o = ord(ch)
+    # CJK symbols and brackets, kana/hangul compatibility, CJK compat forms, halfwidth/fullwidth forms
+    return (0x2E80 <= o <= 0x9FFF) or (0xAC00 <= o <= 0xD7FF) or (0xF900 <= o <= 0xFAFF) \
+        or (0xFE30 <= o <= 0xFE4F) or (0xFF00 <= o <= 0xFFEF) or (0xA000 <= o <= 0xABFF)
+
+
+def non_latin_letters(s: str) -> list[str]:
+    return [ch for ch in s if unicodedata.category(ch).startswith("L") and not is_latin_letter(ch)]
+
+
+def latin_only(s: str) -> str:
+    """Removes letters outside the Latin script, their combining marks and their punctuation."""
+    out = []
+    dropped_prev = False
+    for ch in s:
+        o = ord(ch)
+        if 0xFF01 <= o <= 0xFF5E:  # fullwidth ASCII becomes plain ASCII
+            ch = chr(o - 0xFEE0)
+        cat = unicodedata.category(ch)
+        if cat.startswith("L"):
+            keep = is_latin_letter(ch)
+        elif cat.startswith("M"):
+            keep = not dropped_prev
+        elif cat == "Nd":
+            keep = ch.isascii()
+        else:
+            keep = not _non_latin_punct(ch)
+        if keep:
+            out.append(ch)
+            if not cat.startswith("M"):
+                dropped_prev = False
+        else:
+            if not cat.startswith("M"):
+                dropped_prev = True
+    return tidy("".join(out))
+
+
+_EMPTY_BRACKETS = re.compile(r"[\(\[\{]\s*[\)\]\}]")
+_DANGLING = re.compile(r"(?:\s*[|:/,;\-]\s*)+$")
+_LEADING = re.compile(r"^(?:\s*[|:/,;\-!?.·]\s*)+")
+_DOUBLE_SEP = re.compile(r"\s*\|\s*(?:\|\s*)+")
+_REPEAT_COMMA = re.compile(r",(?:\s*,)+")
+_SPACE_BEFORE_PUNCT = re.compile(r"\s+([,.;!?](?:\s|$))")
+_COMMA_BEFORE_PUNCT = re.compile(r",\s*([.!?;:)\]}])")
+_OPEN_THEN_COMMA = re.compile(r"([(\[{])\s*,\s*")
+
+# The app family shows no em or en dashes (class_scan EM_DASH). En dash, em dash, horizontal bar.
+# Escapes, not literal characters, so this source file passes the same no-dash scan.
+DASHES = "\u2013\u2014\u2015"
+_D = "\u2013\u2014\u2015"
+_DASH_RANGE = re.compile(r"(?<=\d)\s*[%s]+\s*(?=\d)" % _D)
+_DASH_EDGE = re.compile(r"^[\s%s]+|[\s%s]+$" % (_D, _D))
+# a dash right after a sentence or clause mark adds nothing ("Wait: <dash> yes" -> "Wait: yes")
+_DASH_AFTER_PUNCT = re.compile(r"(?<=[,;:.!?])\s*[%s][\s%s]*" % (_D, _D))
+_DASH_AFTER_OPEN = re.compile(r"(?<=[(\[{])\s*[%s][\s%s]*" % (_D, _D))
+_DASH_RUN = re.compile(r"\s*[%s][\s%s]*" % (_D, _D))
+
+
+def fold_dashes(s: str) -> str:
+    """2019<en dash>2021 -> 2019-2021; leading/trailing dash dropped; any other dash run -> ", "."""
+    if not any(c in s for c in DASHES):
+        return s
+    s = _DASH_RANGE.sub("-", s)
+    s = _DASH_EDGE.sub("", s)
+    s = _DASH_AFTER_PUNCT.sub(" ", s)
+    s = _DASH_AFTER_OPEN.sub("", s)
+    return _DASH_RUN.sub(", ", s)
+
+
+def tidy(s: str) -> str:
+    s = _WS.sub(" ", fold_dashes(s))
+    prev = None
+    while prev != s:
+        prev = s
+        s = _EMPTY_BRACKETS.sub("", s)
+        s = _DOUBLE_SEP.sub(" | ", s)
+        # removed tokens leave "Music, , Podbean" and "Daebak , a word": close the gaps
+        s = _REPEAT_COMMA.sub(",", s)
+        s = _SPACE_BEFORE_PUNCT.sub(r"\1", s)
+        s = _COMMA_BEFORE_PUNCT.sub(r"\1", s)
+        s = _OPEN_THEN_COMMA.sub(r"\1", s)
+        s = _WS.sub(" ", s).strip()
+    s = _DANGLING.sub("", s)
+    s = _LEADING.sub("", s)
+    return s.strip()
+
+
+def plain_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    s = raw
+    # entities can wrap markup (&lt;p&gt;), so decode, strip tags, decode again
+    for _ in range(2):
+        s = html.unescape(s)
+        s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>", " ", s)
+        s = _TAG.sub(" ", s)
+    s = _CTRL.sub("", s)
+    s = s.replace(" ", " ")
+    return _WS.sub(" ", s).strip()
+
+
+def clip_words(s: str, n: int = DESC_MAX) -> str:
+    if len(s) <= n:
+        return s
+    cut = s[: n - 1]
+    sp = cut.rfind(" ")
+    if sp >= n // 2:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:-|.") + "…"
+
+
+def clean_title(raw: str | None) -> str:
+    return latin_only(scrub_pii(plain_text(raw)))
+
+
+# Host boilerplate that carries no episode information (and mostly links, which the scrub removes anyway)
+_BOILER = re.compile(r"(?i)(hosted on acast\.?\s*see acast\.com/privacy[^.]*\.?|see acast\.com/privacy[^.]*\.?"
+                     r"|support this podcast:?|send in a voice message:?|become a supporter of this podcast:?"
+                     r"|listen ad-free[^.]*\.?|privacy policy:?|learn more about your ad choices\.?[^.]*\.?)")
+
+
+def clean_desc(raw: str | None) -> str:
+    return clip_words(latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True)))
+
+
+SHOW_DESC_MAX = 300
+SHOW_DESC_MIN = 20
+
+
+def clean_show_desc(raw: str | None) -> str:
+    """Channel description for the show page: same hygiene as episode text, 300 chars, "" when too thin."""
+    t = latin_only(scrub_pii(_BOILER.sub(" ", plain_text(raw)), trim_dangling=True))
+    if len(t) < SHOW_DESC_MIN:
+        return ""
+    return clip_words(t, SHOW_DESC_MAX)
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse_duration(v: str | None) -> int:
+    if not v:
+        return 0
+    v = v.strip()
+    try:
+        if ":" in v:
+            parts = [float(p) for p in v.split(":")]
+            if len(parts) > 3 or any(p < 0 for p in parts):
+                return 0
+            sec = 0.0
+            for p in parts:
+                sec = sec * 60 + p
+        else:
+            sec = float(v)
+    except ValueError:
+        return 0
+    sec = int(sec)
+    return sec if 0 < sec < 48 * 3600 else 0
+
+
+_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def parse_date_ms(v: str | None) -> int:
+    if not v:
+        return 0
+    v = v.strip()
+    d = None
+    try:
+        d = parsedate_to_datetime(v)
+    except (TypeError, ValueError, IndexError):
+        d = None
+    if d is None and _ISO.match(v):
+        try:
+            d = dt.datetime.fromisoformat(v.replace("Z", "+00:00").replace(" ", "T", 1))
+        except ValueError:
+            try:
+                d = dt.datetime.strptime(v[:10], "%Y-%m-%d")
+            except ValueError:
+                d = None
+    if d is None:
+        return 0
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    ms = int(d.timestamp() * 1000)
+    return ms if ms > 0 else 0
+
+
+def https_url(u: str | None) -> str:
+    u = (html.unescape(u or "")).strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    elif u.lower().startswith("http://"):
+        u = "https://" + u[7:]
+    if not u.lower().startswith("https://") or any(c.isspace() for c in u):
+        return ""
+    return u
+
+
+def _truthy_explicit(v: str | None) -> bool:
+    return (v or "").strip().lower() in ("yes", "true", "explicit")
+
+
+def _local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _ns(tag) -> str:
+    return tag[1:].split("}", 1)[0] if isinstance(tag, str) and tag.startswith("{") else ""
+
+
+def _is_itunes(tag) -> bool:
+    return "itunes" in _ns(tag).lower()
+
+
+def _item_from_et(el) -> dict:
+    it = {"title": "", "desc": "", "guid": "", "pub": "", "dur": "", "explicit": "", "enclosures": []}
+    desc_candidates = {}
+    for ch in el:
+        ln = _local(ch.tag)
+        txt = "".join(ch.itertext()) if len(ch) else (ch.text or "")
+        if ln == "title" and not _is_itunes(ch.tag) and not it["title"]:
+            it["title"] = txt
+        elif ln == "title" and _is_itunes(ch.tag) and not it["title"]:
+            it["title"] = txt
+        elif ln == "description":
+            desc_candidates.setdefault("description", txt)
+        elif ln == "summary" and _is_itunes(ch.tag):
+            desc_candidates.setdefault("summary", txt)
+        elif ln == "encoded":
+            desc_candidates.setdefault("encoded", txt)
+        elif ln == "guid":
+            it["guid"] = txt.strip()
+        elif ln in ("pubDate", "date", "published") and not it["pub"]:
+            it["pub"] = txt
+        elif ln == "duration" and _is_itunes(ch.tag):
+            it["dur"] = txt
+        elif ln == "explicit" and _is_itunes(ch.tag):
+            it["explicit"] = txt
+        elif ln == "enclosure":
+            it["enclosures"].append({"url": ch.get("url") or "", "type": ch.get("type") or ""})
+    it["desc"] = desc_candidates.get("description") or desc_candidates.get("summary") or desc_candidates.get("encoded") or ""
+    return it
+
+
+def _parse_et(data: bytes) -> dict:
+    root = ET.fromstring(data)
+    chan = root.find("channel")
+    if chan is None:
+        chan = next((e for e in root.iter() if _local(e.tag) == "channel"), None)
+    if chan is None:
+        raise ValueError("no channel")
+    out = {"explicit": "", "title": "", "desc": "", "items": []}
+    descs = {}
+    for ch in chan:
+        ln = _local(ch.tag)
+        # plain <description>, or itunes:summary / itunes:subtitle
+        if ln in ("description", "summary", "subtitle") and ln not in descs and (ln == "description") != _is_itunes(ch.tag):
+            descs[ln] = "".join(ch.itertext())
+        if ln == "explicit" and _is_itunes(ch.tag):
+            out["explicit"] = ch.text or ""
+        elif ln == "title" and not _is_itunes(ch.tag):
+            out["title"] = ch.text or ""
+        elif ln == "item":
+            out["items"].append(_item_from_et(ch))
+    out["desc"] = descs.get("description") or descs.get("summary") or descs.get("subtitle") or ""
+    return out
+
+
+_RX_ITEM = re.compile(r"<item[\s>].*?</item>", re.S | re.I)
+
+
+def _rx_tag(s: str, names) -> str:
+    for n in names:
+        m = re.search(r"<%s(?:\s[^>]*)?>(.*?)</%s\s*>" % (re.escape(n), re.escape(n)), s, re.S | re.I)
+        if m:
+            v = m.group(1).strip()
+            cd = re.fullmatch(r"<!\[CDATA\[(.*)\]\]>", v, re.S)
+            return cd.group(1) if cd else v
+    return ""
+
+
+def _rx_attr(tag: str, name: str) -> str:
+    m = re.search(r'\b%s\s*=\s*"([^"]*)"' % name, tag) or re.search(r"\b%s\s*=\s*'([^']*)'" % name, tag)
+    return m.group(1) if m else ""
+
+
+def _parse_rx(text: str) -> dict:
+    """Tolerant fallback for broken or truncated XML: complete <item> blocks only."""
+    if not re.search(r"<(rss|channel|feed)[\s>]", text, re.I):
+        raise ValueError("not a feed")
+    head = re.split(r"<item[\s>]", text, 1, flags=re.I)[0]
+    out = {"explicit": _rx_tag(head, ["itunes:explicit"]), "title": _rx_tag(head, ["title"]),
+           "desc": _rx_tag(head, ["description"]) or _rx_tag(head, ["itunes:summary"]) or _rx_tag(head, ["itunes:subtitle"]),
+           "items": []}
+    for blk in _RX_ITEM.findall(text):
+        encs = [{"url": html.unescape(_rx_attr(t, "url")), "type": _rx_attr(t, "type")}
+                for t in re.findall(r"<enclosure\b[^>]*>", blk, re.I)]
+        title = _rx_tag(blk, ["title", "itunes:title"])
+        out["items"].append({
+            "title": title,
+            "desc": _rx_tag(blk, ["description", "itunes:summary", "content:encoded"]),
+            "guid": html.unescape(_rx_tag(blk, ["guid"])).strip(),
+            "pub": _rx_tag(blk, ["pubDate", "dc:date"]),
+            "dur": _rx_tag(blk, ["itunes:duration"]),
+            "explicit": _rx_tag(blk, ["itunes:explicit"]),
+            "enclosures": encs,
+        })
+    return out
+
+
+def parse_feed(data: bytes) -> dict:
+    try:
+        feed = _parse_et(data)
+        feed["parser"] = "et"
+        return feed
+    except (ET.ParseError, ValueError):
+        text = data.decode("utf-8", "replace")
+        feed = _parse_rx(text)
+        feed["parser"] = "rx"
+        return feed
+
+
+def _audio_enclosure(encs: list[dict]) -> str:
+    for e in encs:
+        t = (e.get("type") or "").lower()
+        url = e.get("url") or ""
+        if t.startswith("audio/") or ((t in ("", "application/octet-stream", "binary/octet-stream")) and AUDIO_EXT.search(url)):
+            return url
+    return ""
+
+
+def episodes_from_feed(feed: dict, max_eps: int, now_ms: int, report: list | None = None) -> list[dict]:
+    eps, seen_g, seen_u = [], set(), set()
+    for order, it in enumerate(feed["items"]):
+        u = https_url(_audio_enclosure(it.get("enclosures") or []))
+        if not u:
+            continue
+        t = clean_title(it.get("title"))
+        if len(t) < MIN_TITLE:
+            continue
+        ms = parse_date_ms(it.get("pub"))
+        if ms > now_ms + 2 * DAY_MS:  # scheduled for the future: not out yet
+            continue
+        g = plain_text(it.get("guid")) or u
+        if g in seen_g or u in seen_u:
+            continue
+        seen_g.add(g); seen_u.add(u)
+        ep = {"g": g[:300], "t": t, "d": clean_desc(it.get("desc")), "u": u, "ms": ms, "s": parse_duration(it.get("dur"))}
+        # owner ruling Dec 10: explicit items stay and carry an E mark; the key is omitted when false (smaller file)
+        if _truthy_explicit(it.get("explicit")):
+            ep["explicit"] = True
+        eps.append((ms, order, ep))
+    # newest first; undated rows keep feed order after the dated ones
+    eps.sort(key=lambda x: (-x[0] if x[0] else 1, x[1]))
+    return [e for _, _, e in eps[:max_eps]]
+
+# ---------------------------------------------------------------- fetching
+
+
+def fetch(url: str) -> bytes:
+    import requests  # local import: the self-test and unit tests need no network stack
+
+    last = None
+    for attempt in range(ATTEMPTS):
+        try:
+            with requests.get(url, headers={"User-Agent": UA, "Accept": "application/rss+xml, application/xml;q=0.9, */*;q=0.5"},
+                              timeout=TIMEOUT_S, stream=True, allow_redirects=True) as r:
+                if r.status_code != 200:
+                    raise IOError("HTTP %d" % r.status_code)
+                buf = bytearray()
+                for chunk in r.iter_content(65536):
+                    buf += chunk
+                    if len(buf) >= FEED_CAP:
+                        break
+                return bytes(buf[:FEED_CAP])
+        except Exception as e:  # noqa: BLE001 - any failure is retried once, then reported
+            last = e
+            if attempt + 1 < ATTEMPTS:
+                time.sleep(2)
+    raise IOError(str(last)[:200])
+
+# ---------------------------------------------------------------- roster
+
+REGION_TLD = re.compile(r"^https?://[^/]*\.(tw|hk|mo)(:\d+)?(/|$)", re.I)
+REGION_WORD = re.compile(r"\b(taiwan|hong\s*kong|macau|macao|tibet)\b", re.I)
+
+
+def validate_roster(doc: dict) -> list[str]:
+    """Schema and region-guard check shared by sync_rosters.py and the builder."""
+    errs = []
+    if doc.get("schema") != 1:
+        errs.append("schema must be 1")
+    if not isinstance(doc.get("app"), str) or not ID_RE.match(doc.get("app") or ""):
+        errs.append("bad app slug")
+    shows = doc.get("shows")
+    if not isinstance(shows, list) or not shows:
+        return errs + ["no shows"]
+    ids = set()
+    for s in shows:
+        sid = s.get("id", "")
+        if not ID_RE.match(sid or ""):
+            errs.append("bad id %r" % sid)
+        if sid in ids:
+            errs.append("duplicate id %s" % sid)
+        ids.add(sid)
+        for k in ("title", "publisher", "lang", "feedUrl", "verified", "addedBy"):
+            if not isinstance(s.get(k), str) or not s.get(k):
+                errs.append("%s: missing %s" % (sid, k))
+        if not (s.get("feedUrl") or "").startswith("https://"):
+            errs.append("%s: feedUrl not https" % sid)
+        # artUrl is the cover the app shows (the Apple Podcasts artwork when the show is listed there);
+        # artUrlPublisher keeps the publisher's original cover for reference and is never emitted
+        for k in ("link", "artUrl", "artUrlPublisher"):
+            v = s.get(k, "")
+            if not isinstance(v, str) or (v and not v.startswith("https://")):
+                errs.append("%s: %s must be https or empty" % (sid, k))
+        if "appleId" in s and (type(s["appleId"]) is not int or s["appleId"] <= 0):
+            errs.append("%s: appleId must be a positive integer" % sid)
+        if "desc" in s and not isinstance(s["desc"], str):
+            errs.append("%s: desc override must be a string" % sid)
+        if "tier" in s and (type(s["tier"]) is not int or not 1 <= s["tier"] <= 4):
+            errs.append("%s: tier must be 1 to 4" % sid)
+        if "dormant" in s and s["dormant"] is not True:
+            errs.append("%s: dormant must be true when present" % sid)
+        # the builder reads the explicit flag from the feed on every run; a stored copy would go stale
+        if "explicit" in s:
+            errs.append("%s: explicit is derived from the feed, not stored in the roster" % sid)
+        for k in ("title", "publisher"):
+            if non_latin_letters(s.get(k) or ""):
+                errs.append("%s: non-Latin letters in %s" % (sid, k))
+            if any(c in (s.get(k) or "") for c in DASHES):
+                errs.append("%s: em/en dash in %s" % (sid, k))
+        for k in ("feedUrl", "link", "artUrl", "artUrlPublisher"):
+            if REGION_TLD.search(str(s.get(k) or "")):
+                errs.append("%s: contested TLD in %s" % (sid, k))
+        for k in ("title", "publisher", "topicNote"):
+            if REGION_WORD.search(s.get(k) or ""):
+                errs.append("%s: contested region word in %s" % (sid, k))
+    langs = doc.get("langs")
+    if not isinstance(langs, dict) or not langs:
+        errs.append("no langs")
+    else:
+        for lang, lst in langs.items():
+            if len(set(lst)) != len(lst):
+                errs.append("langs.%s has duplicates" % lang)
+            for sid in lst:
+                if sid not in ids:
+                    errs.append("langs.%s: unknown id %s" % (lang, sid))
+    return errs
+
+
+def load_killswitch(app: str, path: str | None = None) -> dict:
+    path = path or os.path.join(HERE, "killswitch.json")
+    ks = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            ks = (json.load(fh) or {}).get(app) or {}
+    mv = {"play": 0, "playAaos": 0, "appning": 0}
+    mv.update({k: int(v) for k, v in (ks.get("minVersionCode") or {}).items()})
+    return {"enabled": bool(ks.get("enabled", True)), "minVersionCode": mv,
+            "disabledShows": sorted(set(ks.get("disabledShows") or []))}
+
+# ---------------------------------------------------------------- snapshot + gate
+
+SHOW_KEYS = ("id", "title", "publisher", "lang", "desc", "feedUrl", "link", "artUrl", "le", "episodes")
+EP_KEYS = ("g", "t", "d", "u", "ms", "s")
+OPTIONAL_KEYS = ("explicit",)  # present only when true
+
+
+def _keys_ok(obj: dict, required) -> bool:
+    return set(obj) - set(OPTIONAL_KEYS) == set(required) and set(obj) >= set(required)
+
+
+def to_bytes(obj: dict) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def eps_cap(pos: int, top_eps: int, tail_eps: int, top: int) -> int:
+    """The first `top` shows of a language file carry up to top_eps episodes, the rest tail_eps (file size bound)."""
+    return top_eps if pos < top else tail_eps
+
+
+def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DEFAULT_EPISODES,
+         tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP) -> list[str]:
+    """Returns the reasons this language file must not ship; empty = pass."""
+    errs = []
+    try:
+        body = to_bytes(snapshot)
+        if json.loads(body.decode("utf-8")) != snapshot:
+            errs.append("json round trip differs")
+    except (TypeError, ValueError) as e:
+        return ["json: %s" % e]
+    if len(body) > MAX_FILE_BYTES:
+        errs.append("file is %d bytes, over %d" % (len(body), MAX_FILE_BYTES))
+    n_dash = sum(body.decode("utf-8").count(c) for c in DASHES)
+    if n_dash:
+        errs.append("%d em/en dash characters in the file" % n_dash)
+    if snapshot.get("schema") != 1 or snapshot.get("lang") != lang or snapshot.get("app") != roster.get("app"):
+        errs.append("header mismatch")
+    roster_ids = {s["id"] for s in roster["shows"]}
+    wanted = [i for i in roster["langs"].get(lang, []) if i not in set(disabled)]
+    shows = snapshot.get("shows") or []
+    ids = [s.get("id") for s in shows]
+    if len(set(ids)) != len(ids):
+        errs.append("duplicate show ids")
+    for sid in ids:
+        if sid not in roster_ids:
+            errs.append("show %s not in roster" % sid)
+        if sid in set(disabled):
+            errs.append("show %s is disabled" % sid)
+    need = math.ceil(MIN_SHARE * len(wanted))
+    present = len([i for i in ids if i in set(wanted)])
+    if present < need or not shows:
+        errs.append("only %d of %d roster shows (need %d)" % (present, len(wanted), need))
+    for pos, s in enumerate(shows):
+        sid = s.get("id")
+        if not _keys_ok(s, SHOW_KEYS):
+            errs.append("%s: keys %s" % (sid, sorted(s)))
+            continue
+        # the app reads the flag as a JSON boolean; "yes", 1 or false would be a schema drift
+        if "explicit" in s and s["explicit"] is not True:
+            errs.append("%s: explicit must be true when present" % sid)
+        if not str(s["feedUrl"]).startswith("https://"):
+            errs.append("%s: feedUrl not https" % sid)
+        for k in ("link", "artUrl"):
+            if s[k] and not str(s[k]).startswith("https://"):
+                errs.append("%s: %s not https" % (sid, k))
+        eps = s["episodes"]
+        if not eps:
+            errs.append("%s: no episodes" % sid)
+        cap = eps_cap(pos, max_eps, tail_eps, top)
+        if len(eps) > cap:
+            errs.append("%s: %d episodes > %d at position %d" % (sid, len(eps), cap, pos + 1))
+        if not isinstance(s["desc"], str) or len(s["desc"]) > SHOW_DESC_MAX:
+            errs.append("%s: desc not a string of at most %d chars" % (sid, SHOW_DESC_MAX))
+            continue
+        for k in ("title", "publisher", "desc"):
+            if non_latin_letters(s[k]):
+                errs.append("%s: non-Latin %s" % (sid, k))
+            if pii_hits(s[k]):
+                errs.append("%s: PII in %s %r" % (sid, k, pii_hits(s[k])))
+        last = None
+        for e in eps:
+            if not _keys_ok(e, EP_KEYS):
+                errs.append("%s: episode keys %s" % (sid, sorted(e)))
+                continue
+            if "explicit" in e and e["explicit"] is not True:
+                errs.append("%s: episode explicit must be true when present" % sid)
+            if not str(e["u"]).startswith("https://"):
+                errs.append("%s: audio not https %s" % (sid, e["u"]))
+            if not isinstance(e["ms"], int) or not isinstance(e["s"], int) or e["s"] < 0:
+                errs.append("%s: bad numbers" % sid)
+            if len(e["t"]) < MIN_TITLE or len(e["d"]) > DESC_MAX:
+                errs.append("%s: title/desc length" % sid)
+            for k in ("t", "d"):
+                if non_latin_letters(e[k]):
+                    errs.append("%s: non-Latin letters in %s %r" % (sid, k, e[k][:40]))
+                if pii_hits(e[k]):
+                    errs.append("%s: PII in %s %r" % (sid, k, pii_hits(e[k])))
+            if last is not None and e["ms"] and last and e["ms"] > last:
+                errs.append("%s: episodes not newest first" % sid)
+            last = e["ms"] or last
+        if eps and s["le"] != max(e["ms"] for e in eps):
+            errs.append("%s: le mismatch" % sid)
+    return errs
+
+
+def build_show(s: dict, eps: list[dict], feed_desc: str = "", explicit: bool = False) -> dict:
+    # a roster "desc" override wins over the feed's channel description
+    desc = clean_show_desc(s["desc"]) if isinstance(s.get("desc"), str) else feed_desc
+    out = {"id": s["id"], "title": tidy(s["title"]), "publisher": tidy(s["publisher"]), "lang": s["lang"], "desc": desc,
+           "feedUrl": s["feedUrl"], "link": s.get("link") or "", "artUrl": s.get("artUrl") or "",
+           "le": max((e["ms"] for e in eps), default=0), "episodes": eps}
+    if explicit:
+        out["explicit"] = True
+    return out
+
+
+def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: dict | None = None,
+            state: dict | None = None, disabled=(), log=print) -> tuple[dict, dict, set]:
+    """Fetches every show once. Returns ({id: show json}, new state, ids of channel-explicit shows).
+
+    max_eps is the largest per-show count any language file may carry; snapshot_for trims per position."""
+    prev_shows = prev_shows or {}
+    state = state if state is not None else {"schema": 1, "shows": {}}
+    st = state.setdefault("shows", {})
+    todo = [s for s in roster["shows"] if s["id"] not in set(disabled)]
+
+    def one(s):
+        try:
+            data = fetcher(s["feedUrl"])
+            feed = parse_feed(data)
+            return s, feed, None
+        except Exception as e:  # noqa: BLE001 - reported per show
+            return s, None, str(e)[:160]
+
+    with ThreadPoolExecutor(PARALLEL) as ex:
+        results = list(ex.map(one, todo))
+    out, explicit = {}, set()
+    for s, feed, err in results:
+        sid = s["id"]
+        rec = st.setdefault(sid, {})
+        if feed is not None:
+            # owner ruling Dec 10: a channel-explicit show stays in and is marked, not dropped
+            is_explicit = _truthy_explicit(feed.get("explicit"))
+            if is_explicit:
+                explicit.add(sid)
+            eps = episodes_from_feed(feed, max_eps, now_ms)
+            rec.update({"failedSince": None, "lastOk": now_ms})
+            if eps:
+                out[sid] = build_show(s, eps, clean_show_desc(feed.get("desc")), is_explicit)
+                log("  ok   %-28s %2d eps (%s)%s" % (sid, len(eps), feed.get("parser"), " E" if is_explicit else ""))
+            else:
+                log("  DROP %s: no playable episodes" % sid)
+            continue
+        since = rec.get("failedSince") or now_ms
+        rec["failedSince"] = since
+        if sid in prev_shows and now_ms - since <= CARRY_DAYS * DAY_MS:
+            ps = dict(prev_shows[sid])
+            # files published before a hygiene rule existed must not fail today's gate
+            ps["episodes"] = [dict(e, t=tidy(e["t"]), d=tidy(e["d"])) for e in ps["episodes"]]
+            ps["desc"] = tidy(ps.get("desc") or "")
+            # roster fields win so a rename or art change still lands during an outage
+            # carried shows keep their previous desc (older snapshots had none)
+            ps.update({k: v for k, v in build_show(s, ps["episodes"], ps.get("desc") or "").items() if k != "episodes"})
+            out[sid] = ps
+            log("  CARRY %s: %s (failing since %s)" % (sid, err, dt.datetime.fromtimestamp(since / 1000, dt.timezone.utc).date()))
+        else:
+            log("  FAIL %s: %s" % (sid, err))
+    return out, state, explicit
+
+
+def snapshot_for(roster: dict, lang: str, shows: dict, now_ms: int, top_eps: int = DEFAULT_EPISODES,
+                 tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP) -> dict:
+    """Shows in roster order; the cap follows the position in this file, so one show may carry
+    20 episodes in English (rank 5) and 10 in Spanish (rank 35, after the Spanish shows)."""
+    picked = []
+    for i in roster["langs"][lang]:
+        if i in shows:
+            s = shows[i]
+            cap = eps_cap(len(picked), top_eps, tail_eps, top)
+            if len(s["episodes"]) > cap:
+                eps = s["episodes"][:cap]  # newest first, so le stays the newest
+                s = dict(s, episodes=eps, le=max((e["ms"] for e in eps), default=0))
+            picked.append(s)
+    return {"schema": 1, "app": roster["app"], "lang": lang, "at": now_ms, "shows": picked}
+
+# ---------------------------------------------------------------- storage
+
+
+class LocalStore:
+    def __init__(self, root: str):
+        self.root = root
+
+    def get(self, name: str) -> bytes | None:
+        p = os.path.join(self.root, name)
+        if not os.path.exists(p):
+            return None
+        with open(p, "rb") as fh:
+            return fh.read()
+
+    def put(self, name: str, body: bytes, immutable: bool) -> None:
+        os.makedirs(self.root, exist_ok=True)
+        tmp = os.path.join(self.root, name + ".tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+        os.replace(tmp, os.path.join(self.root, name))
+
+    def list(self) -> list[str]:
+        return sorted(os.listdir(self.root)) if os.path.isdir(self.root) else []
+
+    def delete(self, name: str) -> None:
+        os.remove(os.path.join(self.root, name))
+
+
+class R2Store:
+    """Bodies are stored gzip-encoded; get() returns the decompressed bytes."""
+
+    def __init__(self, app: str):
+        import boto3
+
+        self.s3 = boto3.client("s3", endpoint_url=os.environ["R2_ENDPOINT_URL"],
+                               aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+                               aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"], region_name="auto")
+        self.bucket = os.environ.get("R2_BUCKET", "halcyon-news-tts")
+        self.prefix = "cast/%s/" % app
+
+    def get(self, name: str) -> bytes | None:
+        from botocore.exceptions import ClientError
+
+        try:
+            obj = self.s3.get_object(Bucket=self.bucket, Key=self.prefix + name)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                return None
+            raise
+        body = obj["Body"].read()
+        # boto3 does not undo Content-Encoding, so decompress here
+        if obj.get("ContentEncoding") == "gzip" or body[:2] == b"\x1f\x8b":
+            body = gzip.decompress(body)
+        return body
+
+    def put(self, name: str, body: bytes, immutable: bool) -> None:
+        self.s3.put_object(Bucket=self.bucket, Key=self.prefix + name, Body=gzip.compress(body, mtime=0),
+                           ContentEncoding="gzip", ContentType="application/json",
+                           CacheControl="public, max-age=31536000, immutable" if immutable else "public, max-age=300")
+
+    def list(self) -> list[str]:
+        names, token = [], None
+        while True:
+            kw = {"Bucket": self.bucket, "Prefix": self.prefix}
+            if token:
+                kw["ContinuationToken"] = token
+            r = self.s3.list_objects_v2(**kw)
+            names += [o["Key"][len(self.prefix):] for o in r.get("Contents", [])]
+            if not r.get("IsTruncated"):
+                return names
+            token = r.get("NextContinuationToken")
+
+    def delete(self, name: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=self.prefix + name)
+
+
+def _json_or_none(b: bytes | None):
+    if not b:
+        return None
+    try:
+        return json.loads(b.decode("utf-8"))
+    except ValueError:
+        return None
+
+
+def load_prev(store) -> tuple[dict | None, dict, dict]:
+    """Previous manifest, {lang: snapshot}, {show id: show json (first language that has it)}."""
+    man = _json_or_none(store.get("manifest.json"))
+    snaps, shows = {}, {}
+    if man:
+        for lang, f in (man.get("files") or {}).items():
+            body = store.get(f["path"])
+            if body and hashlib.sha256(body).hexdigest() == f.get("sha256"):
+                snap = _json_or_none(body)
+                if snap:
+                    snaps[lang] = snap
+                    for s in snap.get("shows", []):
+                        # the same show may sit in the 20-episode tier in one language and the 10 in another:
+                        # carry the fuller copy
+                        if len(s.get("episodes") or []) > len((shows.get(s["id"]) or {}).get("episodes") or []):
+                            shows[s["id"]] = s
+    return man, snaps, shows
+
+
+def _same_content(a: dict | None, b: dict) -> bool:
+    if not a:
+        return False
+    return {k: v for k, v in a.items() if k != "at"} == {k: v for k, v in b.items() if k != "at"}
+
+# ---------------------------------------------------------------- main run
+
+
+def run(roster_path: str, out_dir: str | None, publish: bool, seed_dir: str | None, max_eps: int,
+        prev_dir: str | None = None, fetcher=fetch, now_ms: int | None = None, store=None, log=print,
+        tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP) -> int:
+    with open(roster_path, encoding="utf-8") as fh:
+        roster = json.load(fh)
+    errs = validate_roster(roster)
+    if errs:
+        log("roster invalid: " + "; ".join(errs))
+        return 2
+    app = roster["app"]
+    now_ms = now_ms or int(time.time() * 1000)
+    ks = load_killswitch(app)
+    if store is None:
+        store = R2Store(app) if publish else LocalStore(out_dir or os.path.join("out", "cast", app))
+    prev_store = LocalStore(prev_dir) if prev_dir else (store if publish else None)
+    prev_man, prev_snaps, prev_shows = load_prev(prev_store) if prev_store else (None, {}, {})
+    state = (_json_or_none(prev_store.get("state.json")) if prev_store else None) or {"schema": 1, "shows": {}, "retired": {}}
+
+    log("[%s] %d shows, langs %s" % (app, len(roster["shows"]), ",".join(roster["langs"])))
+    shows, state, explicit = collect(roster, max(max_eps, tail_eps), now_ms, fetcher, prev_shows, state, ks["disabledShows"], log)
+
+    files, failed, seeds = {}, [], {}
+    for lang in roster["langs"]:
+        snap = snapshot_for(roster, lang, shows, now_ms, max_eps, tail_eps, top)
+        reasons = gate(snap, roster, lang, ks["disabledShows"], max_eps, tail_eps, top)
+        if reasons:
+            failed.append(lang)
+            log("GATE FAIL %s: %s" % (lang, "; ".join(reasons[:8])))
+            if prev_man and lang in (prev_man.get("files") or {}):
+                files[lang] = prev_man["files"][lang]  # previous file stays live
+            continue
+        if _same_content(prev_snaps.get(lang), snap) and prev_man:
+            files[lang] = prev_man["files"][lang]  # unchanged: no new file, no app download
+            seeds[lang] = to_bytes(prev_snaps[lang])
+            log("%s: unchanged, keeps %s" % (lang, files[lang]["path"]))
+            continue
+        body = to_bytes(snap)
+        sha = hashlib.sha256(body).hexdigest()
+        name = "%s.%s.json" % (lang, sha[:12])
+        store.put(name, body, immutable=True)
+        back = store.get(name)
+        if back is None or hashlib.sha256(back).hexdigest() != sha:
+            failed.append(lang)
+            log("READBACK FAIL %s" % name)
+            if prev_man and lang in (prev_man.get("files") or {}):
+                files[lang] = prev_man["files"][lang]
+            continue
+        files[lang] = {"path": name, "sha256": sha, "bytes": len(body), "shows": len(snap["shows"]),
+                       "episodes": sum(len(s["episodes"]) for s in snap["shows"])}
+        seeds[lang] = body
+        n_ex = sum(1 for s in snap["shows"] if s.get("explicit"))
+        n_ex_eps = sum(1 for s in snap["shows"] for e in s["episodes"] if e.get("explicit"))
+        log("%s: %s %d bytes, %d shows, %d episodes, %d explicit shows, %d explicit episodes"
+            % (lang, name, len(body), files[lang]["shows"], files[lang]["episodes"], n_ex, n_ex_eps))
+
+    if files:
+        manifest = {"schema": 1, "app": app, "at": now_ms, "enabled": ks["enabled"],
+                    "minVersionCode": ks["minVersionCode"], "disabledShows": ks["disabledShows"], "files": files}
+        store.put("manifest.json", to_bytes(manifest), immutable=False)  # manifest last
+        retire(store, state, {f["path"] for f in files.values()}, now_ms, log)
+        store.put("state.json", to_bytes(state), immutable=False)
+    if seed_dir:
+        os.makedirs(seed_dir, exist_ok=True)
+        for lang, body in seeds.items():
+            with open(os.path.join(seed_dir, "%s.json" % lang), "wb") as fh:
+                fh.write(body)
+            log("seed %s.json %d bytes" % (lang, len(body)))
+    if explicit:
+        log("channel-explicit (kept, marked): %s" % ", ".join(sorted(explicit)))
+    if failed:
+        log("FAILED languages: %s" % ", ".join(failed))
+        return 1
+    return 0
+
+
+def retire(store, state: dict, live: set, now_ms: int, log=print) -> None:
+    """Deletes data files that left the manifest more than RETIRE_DAYS ago (apps may still hold the old manifest)."""
+    retired = state.setdefault("retired", {})
+    for name in store.list():
+        if not DATA_RE.match(name) or name in live:
+            retired.pop(name, None)
+            continue
+        since = retired.setdefault(name, now_ms)
+        if now_ms - since > RETIRE_DAYS * DAY_MS:
+            store.delete(name)
+            retired.pop(name, None)
+            log("deleted retired %s" % name)
+    for name in list(retired):
+        if name in live:
+            retired.pop(name)
+
+# ---------------------------------------------------------------- self-test
+
+_GOOD_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
+<title>Fixture</title><itunes:explicit>false</itunes:explicit>
+<description><![CDATA[<p>A weekly show about K-pop comebacks and fandom news. Mail us at hello@example.com</p>]]></description>
+<item><title>Episode two</title><description><![CDATA[<p>Talk about BTS. Mail us at a.b@example.com</p>]]></description>
+<guid>g2</guid><pubDate>Tue, 08 Dec 2026 10:00:00 +0000</pubDate><itunes:duration>1:02:03</itunes:duration>
+<enclosure url="http://cdn.example.com/2.mp3" type="audio/mpeg"/></item>
+<item><title>Episode one</title><description>First</description><guid>g1</guid>
+<pubDate>Mon, 07 Dec 2026 10:00:00 GMT</pubDate><itunes:duration>45:00</itunes:duration>
+<enclosure url="https://cdn.example.com/1.mp3" type="audio/mpeg"/></item>
+</channel></rss>"""
+
+
+def _fixture_roster() -> dict:
+    return {"schema": 1, "app": "selftest", "topic": "kpop", "langs": {"en": ["a", "b"]},
+            "shows": [{"id": i, "title": "Show " + i.upper(), "publisher": "Pub", "lang": "en",
+                       "feedUrl": "https://example.com/%s.xml" % i, "link": "", "artUrl": "",
+                       "topicNote": "x", "verified": "2026-12-09", "addedBy": "harvest"} for i in ("a", "b")]}
+
+
+def selftest() -> int:
+    """Each gate must reject a known-bad fixture and accept the good one (positive control)."""
+    import copy
+    now = parse_date_ms("Wed, 09 Dec 2026 00:00:00 GMT")
+    roster = _fixture_roster()
+    shows, _, explicit = collect(roster, 20, now, fetcher=lambda u: _GOOD_FEED, log=lambda *_: None)
+    good = snapshot_for(roster, "en", shows, now)
+    results = []
+
+    def check(name, snap, want_pass, **kw):
+        errs = gate(snap, roster, "en", **kw)
+        ok = (not errs) == want_pass
+        results.append(ok)
+        print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "accepted" if not errs else "rejected: " + errs[0][:70]))
+
+    check("good fixture", good, True)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["u"] = "http://x.example/a.mp3"
+    check("cleartext audio url", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["feedUrl"] = "http://example.com/a.xml"
+    check("cleartext feed url", bad, False)
+    ok_ex = copy.deepcopy(good); ok_ex["shows"][0]["explicit"] = True; ok_ex["shows"][0]["episodes"][0]["explicit"] = True
+    check("explicit flags true (kept)", ok_ex, True)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["explicit"] = "yes"
+    check("episode explicit not JSON true", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["explicit"] = False
+    check("show explicit false (must be omitted)", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][1]["id"] = "a"
+    check("duplicate ids", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][1]["id"] = "zz"
+    check("id not in roster", bad, False)
+    bad = copy.deepcopy(good); bad["shows"] = bad["shows"][:1]
+    check("under 60 percent of roster", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"] = []
+    check("show with no episodes", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["d"] = "write to fan@example.com"
+    check("PII email in description", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["d"] = "call +1 555 123 4567"
+    check("PII phone in description", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["d"] = "follow @someone"
+    check("PII handle in description", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["t"] = "Episode 방탄"
+    check("non-Latin episode title", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["title"] = "防弾 Show"
+    check("non-Latin show title", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["desc"] = "x" * 301
+    check("show desc over 300 chars", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["desc"] = "Write to fan@example.com any time"
+    check("PII in show desc", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["desc"] = "Weekly talk \ubc29\ud0c4 show"
+    check("non-Latin show desc", bad, False)
+    bad = copy.deepcopy(good); del bad["shows"][0]["desc"]
+    check("show desc missing", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["s"] = float("nan")
+    check("non-JSON value", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"][0]["d"] = "Talk \u2014 more talk"
+    check("em dash in a text field", bad, False)
+    bad = copy.deepcopy(good); bad["shows"][0]["episodes"] = bad["shows"][0]["episodes"] * 11
+    check("over the episode cap", bad, False, max_eps=20)
+    bad = copy.deepcopy(good); bad["shows"][1]["episodes"] = bad["shows"][1]["episodes"][:1] * 2
+    check("tail show over its cap", bad, False, max_eps=20, tail_eps=1, top=1)
+    check("tail cap control", good, True, max_eps=20, tail_eps=2, top=1)
+    bad = copy.deepcopy(good); bad["shows"][0]["desc"] = ""; bad["pad"] = "x" * MAX_FILE_BYTES
+    check("file over 1.5 MB", bad, False)
+    folded = clean_desc("BTS \u2014 live 2019\u20132021: \u2015 encore \u2013")
+    ok = folded == "BTS, live 2019-2021: encore"
+    results.append(ok)
+    print("%s %-34s %r" % ("PASS" if ok else "FAIL", "builder dash fold", folded))
+    # the builder output itself must carry the scrubbed and upgraded values
+    ep = good["shows"][0]["episodes"][0]
+    ok = ep["u"].startswith("https://") and "@" not in ep["d"] and ep["s"] == 3723
+    results.append(ok)
+    print("%s %-34s %s" % ("PASS" if ok else "FAIL", "builder scrub/upgrade/duration", ep))
+    desc = good["shows"][0]["desc"]
+    ok = desc == "A weekly show about K-pop comebacks and fandom news."
+    results.append(ok)
+    print("%s %-34s %r" % ("PASS" if ok else "FAIL", "builder show desc (dangling cut)", desc))
+    # explicit channel and item are kept and marked; a clean feed carries no key at all
+    ex_feed = _GOOD_FEED.replace(b"<itunes:explicit>false</itunes:explicit>", b"<itunes:explicit>yes</itunes:explicit>", 1)         .replace(b"<guid>g1</guid>", b"<guid>g1</guid><itunes:explicit>true</itunes:explicit>")
+    ex, _, ex_ids = collect(roster, 20, now, fetcher=lambda u: ex_feed, log=lambda *_: None)
+    a = ex["a"]
+    ok = ex_ids == {"a", "b"} and a.get("explicit") is True and [e.get("explicit") for e in a["episodes"]] == [None, True]         and "explicit" not in good["shows"][0] and not gate(snapshot_for(roster, "en", ex, now), roster, "en")
+    results.append(ok)
+    print("%s %-34s %s" % ("PASS" if ok else "FAIL", "builder keeps + marks explicit", [e.get("explicit") for e in a["episodes"]]))
+    # optional Apple cover fields: accepted when valid, refused otherwise; the snapshot carries artUrl only
+    apple_art = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts1/v4/a/b/c/x.jpg/600x600bb.jpg"
+    ar = copy.deepcopy(roster)
+    ar["shows"][0].update(appleId=1458858435, artUrlPublisher="https://example.com/orig.jpg", artUrl=apple_art)
+    base_errs = set(validate_roster(roster))  # the fixture's one-letter ids are not roster slugs; count only new errors
+    for name, k, v, want_ok in (("roster appleId + artUrlPublisher ok", None, None, True),
+                                ("roster appleId zero", "appleId", 0, False),
+                                ("roster appleId as string", "appleId", "1458858435", False),
+                                ("roster artUrlPublisher http", "artUrlPublisher", "http://example.com/a.jpg", False)):
+        r2 = copy.deepcopy(ar)
+        if k:
+            r2["shows"][0][k] = v
+        errs = [e for e in validate_roster(r2) if e not in base_errs]
+        ok = (not errs) == want_ok
+        results.append(ok)
+        print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "accepted" if not errs else "rejected: " + errs[0][:70]))
+    ash, _, _ = collect(ar, 20, now, fetcher=lambda u: _GOOD_FEED, log=lambda *_: None)
+    a0 = snapshot_for(ar, "en", ash, now)["shows"][0]
+    ok = a0["artUrl"] == apple_art and "appleId" not in a0 and "artUrlPublisher" not in a0
+    results.append(ok)
+    print("%s %-34s %s" % ("PASS" if ok else "FAIL", "snapshot emits artUrl only", sorted(k for k in a0 if k.startswith("a"))))
+    print("selftest: %d/%d" % (sum(results), len(results)))
+    return 0 if all(results) else 1
+
+
+def main(argv=None) -> int:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--roster", help="roster JSON (cast/rosters/<slug>.cast.json)")
+    ap.add_argument("--out", help="output directory when not publishing")
+    ap.add_argument("--publish", action="store_true", help="upload to R2 (cast/<app>/)")
+    ap.add_argument("--prev", help="directory with a previous run's files (carry-over without R2)")
+    ap.add_argument("--seed-dir", help="also write <lang>.json for the app's assets")
+    ap.add_argument("--episodes", type=int, default=DEFAULT_EPISODES, help="episodes per show in the first --top shows")
+    ap.add_argument("--episodes-tail", type=int, default=DEFAULT_TAIL_EPISODES, help="episodes per show after the first --top")
+    ap.add_argument("--top", type=int, default=DEFAULT_TOP, help="shows per language file that get --episodes")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if not a.roster:
+        ap.error("--roster is required")
+    prev = a.prev
+    if not a.publish and prev is None and a.out:
+        prev = a.out  # a local re-run carries over from its own last output
+    return run(a.roster, a.out, a.publish, a.seed_dir, a.episodes, prev_dir=prev, tail_eps=a.episodes_tail, top=a.top)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

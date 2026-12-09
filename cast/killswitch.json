@@ -1,0 +1,7 @@
+{
+  "kpop-today": {
+    "enabled": true,
+    "minVersionCode": {"play": 0, "playAaos": 0, "appning": 0},
+    "disabledShows": []
+  }
+}

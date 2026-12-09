@@ -1,0 +1,53 @@
+name: Publish cast snapshots
+
+on:
+  schedule:
+    # Every 3 hours at an odd minute, away from the top-of-hour cron crowd.
+    - cron: '37 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  # One publisher at a time per bucket prefix; a queued run waits instead of cancelling a live upload.
+  group: cast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build and publish every roster
+        id: cast
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          R2_BUCKET: halcyon-news-tts
+        run: |
+          # One app's failure must not stop the others, so collect the worst exit code and report it below.
+          worst=0
+          for roster in cast/rosters/*.cast.json; do
+            echo "::group::${roster}"
+            python cast/cast_snapshot.py --roster "${roster}" --publish || { rc=$?; echo "${roster} exited ${rc}"; worst=${rc}; }
+            echo "::endgroup::"
+          done
+          echo "rc=${worst}" >> "$GITHUB_OUTPUT"
+
+      - name: Fail when any snapshot was refused
+        if: steps.cast.outputs.rc != '0'
+        run: |
+          echo "A cast snapshot failed its gate or upload (exit ${{ steps.cast.outputs.rc }}); the previous files stay live."
+          exit 1
