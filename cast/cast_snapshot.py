@@ -1012,6 +1012,14 @@ ART_BAD_RETRY_MS = DAY_MS    # a failed candidate is tried again after a day, no
 ART_MISSING_MAX = 0.10
 ART_SOURCES = ("apple", "feed", "roster", "carry")
 ART_IMAGE_TYPES = ("application/octet-stream", "binary/octet-stream")  # besides image/*
+ART_MAX_CHECK_BYTES = 512 * 1024
+# sha256 of Apple's generic podcast placeholder as mzstatic serves it (200, 600 and 100 px variants,
+# fetched Dec 10 2026 from .../Features/v4/5f/88/96/.../mza_1382744875394257421.png/<size>bb.jpg)
+ART_PLACEHOLDER_SHA256 = frozenset((
+    "ef9c8e09534cf7f7c2d2a53a15aed1a24bb69f9402f7b1ac882bb7fa64c377c5",
+    "7de81e74736df13165b06660a68fc5f6b297b1653b52a97d969f20d000235f7e",
+    "fb346dc903a3a597b1cd5b77e3edafd9ff4a024b31d5a16625e9ad903a198c97",
+))
 
 
 class AppleUnavailable(Exception):
@@ -1148,7 +1156,16 @@ def verify_image(url: str) -> bool:
                     ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     if not (ct.startswith("image/") or ct in ART_IMAGE_TYPES):
                         return False
-                    return bool(next(r.iter_content(2048), b""))
+                    if not is_mz(url):
+                        return bool(next(r.iter_content(2048), b""))
+                    # mzstatic: the whole 200 px variant (a few KB), so Apple's generic placeholder is
+                    # recognised by its bytes even under a path the URL rule does not know
+                    body = b""
+                    for chunk in r.iter_content(65536):
+                        body += chunk
+                        if len(body) > ART_MAX_CHECK_BYTES:
+                            break
+                    return bool(body) and not is_placeholder_bytes(body)
                 if r.status_code < 500 and r.status_code != 429:
                     return False  # 4xx is an answer, not a hiccup
         except Exception:  # noqa: BLE001 - retried once, then the candidate falls through
@@ -1163,9 +1180,24 @@ def art_ttl(url: str) -> int:
     return ART_TTL_MS - jitter
 
 
+def is_placeholder_art(url: str) -> bool:
+    """Apple's generic grey podcast tile (Dec 10: hype-id ngobrol-sinema showed it in the car). Show
+    artwork lives under a Podcasts*, PodcastSource* (or, for old shows, Music*) thumb family; the
+    placeholder is served from the Features family, which never holds a show's own cover."""
+    if not is_mz(url or ""):
+        return False
+    path = urllib.parse.urlsplit(url).path
+    m = re.match(r"/image/thumb/([^/]+)/", path)
+    return bool(m) and m.group(1).lower().startswith("features")
+
+
+def is_placeholder_bytes(body: bytes) -> bool:
+    return hashlib.sha256(body).hexdigest() in ART_PLACEHOLDER_SHA256
+
+
 def _art_ok_url(u: str) -> str:
     u = https_url(u)
-    if not u or REGION_TLD.search(u) or release_pii_hits(u):
+    if not u or REGION_TLD.search(u) or release_pii_hits(u) or is_placeholder_art(u):
         return ""
     return u
 
@@ -1585,6 +1617,13 @@ def _selftest_art_and_handles(roster: dict, now: int, results: list) -> None:
     snap = snapshot_for(r, "en", {k: dict(v, artUrl=res3["art"][k]) for k, v in
                                   collect(r, 20, now, fetcher=lambda u: _GOOD_FEED, log=lambda *_: None)[0].items()}, now)
     errs = gate(snap, r, "en")
+    ph = "https://is1-ssl.mzstatic.com/image/thumb/Features/v4/5f/88/96/x/mza_1.png/600x600bb.jpg"
+    res4 = resolve_art(r, shows, feed_art, {}, {}, now,
+                       AppleClient(lambda u: {"results": [{"collectionId": 11, "artworkUrl600": ph}]} if "lookup" in u
+                                   else {"results": []}, sleep=lambda s: None, log=lambda *_: None),
+                       lambda u: True, log=lambda *_: None)
+    rep("art: Apple placeholder skipped", res4["art"]["a"] == feed_art["a"] and not is_placeholder_art(mz_old)
+        and is_placeholder_art(ph), res4["art"]["a"])
     rep("art: none verifies, kept + gated", [s["artUrl"] for s in snap["shows"]] == ["", ""]
         and any("cover art" in e for e in errs), errs[:1])
     for name, raw, want in (("handle: ft. @artist in title", "Live (ft. @some_artist)", "Live (ft. some_artist)"),

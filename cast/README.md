@@ -121,6 +121,11 @@ parallel. A verified URL is cached in `state.json` (`art.<showId>`: `url`, `veri
 to 7 days (spread by URL so the re-checks do not land in one run); a failed candidate is retried after
 a day. A missing or corrupt state file only means everything is checked again.
 
+Apple's generic grey placeholder never counts as a cover (Dec 10, hype-id `ngobrol-sinema`): an
+mzstatic URL in the `Features` thumb family is refused as a candidate from any source (Apple, feed,
+roster, carry, cache), and the mzstatic check reads the whole 200 px variant and refuses the pinned
+placeholder image hashes (`ART_PLACEHOLDER_SHA256`). The next candidate is used instead.
+
 A show is never dropped for its cover: with no verified candidate it ships `"artUrl": ""` and the
 log says `ART MISSING <id>`. A language file fails the gate when more than 10 percent of its shows
 have no cover (something systemic broke; the previous file stays live). One line per language:

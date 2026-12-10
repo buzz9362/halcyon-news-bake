@@ -622,6 +622,51 @@ def resolve(r, apple, checker, state=None, feed_art=None, prev=None, now=NOW):
     return cs.resolve_art(r, shows, fa, prev or {}, state, now, client, checker, log=lambda *_: None), state, client
 
 
+MZ_PLACEHOLDER = ("https://is1-ssl.mzstatic.com/image/thumb/Features/v4/5f/88/96/5f8896e9-9be5-529a-af14-cc807367568a/"
+                  "mza_1382744875394257421.png/600x600bb.jpg")
+
+
+class Placeholder(unittest.TestCase):
+    """Dec 10: Apple's generic grey tile passed the HTTP check and showed in the car (hype-id ngobrol-sinema)."""
+
+    def test_url_rule_with_controls(self):
+        self.assertTrue(cs.is_placeholder_art(MZ_PLACEHOLDER))
+        self.assertTrue(cs.is_placeholder_art(MZ_PLACEHOLDER.replace("600x600bb", "200x200bb")))
+        for real in ("https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/c8/38/90/x/a.jpg/600x600bb.jpg",
+                     "https://is1-ssl.mzstatic.com/image/thumb/PodcastSource116/v4/e9/da/15/x/f.jpg/600x600bb.jpg",
+                     "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/bb/cc/x/c.jpg/600x600bb.jpg",
+                     "https://cdn.example.com/Features/cover.jpg",  # not mzstatic: the rule does not apply
+                     MZ_OLD):
+            self.assertFalse(cs.is_placeholder_art(real), real)
+
+    def test_bytes_rule_with_control(self):
+        self.assertTrue(all(len(h) == 64 for h in cs.ART_PLACEHOLDER_SHA256))
+        self.assertFalse(cs.is_placeholder_bytes(b"\xff\xd8\xff a real cover"))
+
+    def test_apple_placeholder_falls_back_to_feed(self):
+        r = art_roster()
+        chk = Checker()
+        res, _, _ = resolve(r, FakeApple({101: MZ_PLACEHOLDER, 102: MZ_NEW}), chk)
+        self.assertEqual((res["art"]["aa"], res["source"]["aa"]), ("https://cdn.example.com/aa-feed.jpg", "feed"))
+        self.assertEqual((res["art"]["bb"], res["source"]["bb"]), (MZ_NEW, "apple"))  # control
+        self.assertNotIn(MZ_PLACEHOLDER, chk.calls)  # never even checked
+
+    def test_roster_and_carry_placeholder_skipped(self):
+        r = art_roster()
+        r["shows"][2]["artUrl"] = MZ_PLACEHOLDER
+        prev = {"cc": {"artUrl": MZ_PLACEHOLDER}}
+        res, _, _ = resolve(r, FakeApple({}), Checker(), feed_art={}, prev=prev)
+        self.assertEqual(res["art"]["cc"], "")  # no real cover left: reported as missing, never the grey tile
+        res, _, _ = resolve(r, FakeApple({}), Checker(), feed_art={"cc": "https://cdn.example.com/cc-feed.jpg"}, prev=prev)
+        self.assertEqual(res["art"]["cc"], "https://cdn.example.com/cc-feed.jpg")
+
+    def test_cached_placeholder_is_not_reused(self):
+        # a state.json written before the rule holds the placeholder as verified: it must not survive
+        state = {"art": {"aa": {"url": MZ_PLACEHOLDER, "verifiedAt": NOW - 1000, "source": "apple", "appleId": 101}}}
+        res, _, _ = resolve(art_roster(), FakeApple({101: MZ_PLACEHOLDER}), Checker(), state=state)
+        self.assertEqual(res["art"]["aa"], "https://cdn.example.com/aa-feed.jpg")
+
+
 class CoverArt(unittest.TestCase):
     def test_apple_lookup_updates_changed_artwork(self):
         new_raw = MZ_NEW.replace("600x600bb", "100x100bb")
