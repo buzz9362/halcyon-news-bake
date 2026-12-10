@@ -24,6 +24,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -81,7 +82,117 @@ def pii_hits(s: str) -> list[str]:
     for rx in (PII_URL, PII_EMAIL, PII_HANDLE, PII_DOMAIN):
         hits += [m.group(0) for m in rx.finditer(s)]
     hits += [s[a:b] for a, b in _phone_spans(s)]
-    return hits
+    return hits + release_pii_hits(s)
+
+
+# ---- Release-gate PII patterns, VENDORED (keep identical; tests/test_cast_snapshot.py checks them
+# against the originals when they are present on the machine). The bundled seed of an OEM build is
+# scanned by these patterns, and the builder runs on GitHub where the tool files are not present, so
+# the builder carries its own copy and refuses any file they would flag.
+# Source 1: App Market Submission/_catalog_state/tools/pii_lib.py (PII, ALLOW, scan_text)
+REL_PII = re.compile('[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*|[A-Za-z]:[\\\\/]Users[\\\\/]|[A-Za-z]:[\\\\/]Users', re.I)
+REL_ALLOW = ("validator@archive.org", "malware@archive.org", "admin@soundica.app")
+# Source 2: App Market Submission/_catalog_state/tools/gate_appning_aug17.py (EMAIL_RE, REAL_TLDS,
+# EMAIL_ALLOW_DOMAINS, EMAIL_ALLOW_EXACT, PARTIAL_EMAIL_RE, NEEDLES). The needles are personal data
+# and this file is published, so they are carried as digests only (REL_NEEDLES below).
+REL_EMAIL_RE = re.compile(
+    r"[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,24})")
+REL_REAL_TLDS = {
+    "com","org","net","edu","gov","mil","int","info","biz","io","co","me","tv","app","dev","xyz",
+    "email","live","online","site","cloud","de","fr","ca","uk","jp","kr","in","au","nl","se","es",
+    "it","ru","br","ch","at","be","dk","fi","no","pl","pt","cz","hu","gr","ie","nz","za","mx","ar",
+    "cl","tr","ua","il","hk","tw","sg","my","th","vn","id","ph","eu","us",
+}
+REL_EMAIL_ALLOW_DOMAINS = ("soundica.app", "halcyonaudio.com")
+REL_EMAIL_ALLOW_EXACT = ()
+REL_PARTIAL_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9._-]{2,}")
+# The same gate's NEEDLES (case-sensitive byte strings, searched in utf-8 and utf-16le) are vendored
+# as (first two bytes, length, sha256) so this public file does not carry them: a needle hits where
+# a slice with that prefix and length hashes to the digest. Dec 10: "OneDrive" (one of the needles)
+# in a tech podcast's episode text would have failed the gate on the circuitly seed.
+REL_NEEDLES = (
+    (b"bu", 5, "113016c508a7e84ac1960646f398e0e73222dc80892c126ab14cea28a1378d20"),
+    (b"bu", 8, "68ee929078ebdee6434ab1e710ca4552b63553aea09723555d0d2719d2641e8b"),
+    (b"bc", 10, "ff00a20080f72cee69e280b5acae08e257e4f68b63b4eb82dba6584d558060a9"),
+    (b"On", 8, "8a7a54d38f1a7e32e432cdd4defa812a03c7cd74bd291ed8a8eac8f24a9f0c68"),
+    (b"CH", 12, "a801bd95d9862710088cc35a9a2f1e3aad45bbf64dad1311f9e09273c3f48040"),
+    (b"So", 6, "658c4eae771b3d3dc37d9e17e9a995ccabad918ed1b5c19a50f0e3aa1bf44566"),
+)
+# ---- end of vendored patterns
+
+
+def needle_hits(data: bytes) -> list[str]:
+    """The OEM gate's owner-needle scan over raw bytes, in utf-8 and utf-16le. Returns labels only
+    ("needle#k"), never the matched text."""
+    out = []
+    for k, (prefix, n, digest) in enumerate(REL_NEEDLES):
+        for enc_prefix, step in ((prefix, 1), (prefix.decode("ascii").encode("utf-16le"), 2)):
+            size = n * step
+            start = data.find(enc_prefix)
+            while start >= 0:
+                piece = data[start:start + size]
+                if step == 2:
+                    try:
+                        piece = piece.decode("utf-16le").encode("ascii")
+                    except (UnicodeDecodeError, UnicodeEncodeError):
+                        piece = b""
+                if len(piece) == n and hashlib.sha256(piece).hexdigest() == digest:
+                    out.append("needle#%d" % k)
+                start = data.find(enc_prefix, start + 1)
+    return out
+
+
+def _rel_allowed(addr: str) -> bool:
+    low = addr.lower()
+    return low in REL_EMAIL_ALLOW_EXACT or any(low.endswith("@" + d) or low.endswith("." + d) for d in REL_EMAIL_ALLOW_DOMAINS)
+
+
+# No vendored pattern can match across a character outside this set, and none has a lookaround or
+# anchor, so scanning the pieces between such characters finds exactly the same matches. It also
+# keeps the scan linear: REL_PII's unbounded run backtracks quadratically over a long word with no "@".
+_REL_SPLIT = re.compile(r"[^A-Za-z0-9._%+\-@:\\/]+")
+
+
+def release_pii_hits(text: str) -> list[str]:
+    """What the release gates report for this text: pii_lib.scan_text, then the OEM gate's full and
+    partial email scans, applied the same way (same allow lists, same skips)."""
+    hits = []
+    for piece in _REL_SPLIT.split(text):
+        has_at = "@" in piece
+        if not has_at and "users" not in piece.lower():
+            continue
+        hits += [m.group(0) for m in REL_PII.finditer(piece)
+                 if m.group(0) not in REL_ALLOW and not m.group(0).startswith("http")]
+        if not has_at:
+            continue
+        for m in REL_EMAIL_RE.finditer(piece):
+            if m.group(1).lower() in REL_REAL_TLDS and not _rel_allowed(m.group(0)):
+                hits.append(m.group(0))
+        hits += [m.group(0) for m in REL_PARTIAL_EMAIL_RE.finditer(piece) if not _rel_allowed(m.group(0))]
+    return hits + needle_hits(text.encode("utf-8"))
+
+
+def release_pii_hits_bytes(body: bytes) -> list[str]:
+    """The OEM gate decodes every text entry as utf-8 AND utf-16le (Android stores strings either way),
+    and searches its needles in the raw bytes in both encodings."""
+    out = needle_hits(body)
+    for enc in ("utf-8", "utf-16le"):
+        out += release_pii_hits(body.decode(enc, errors="ignore"))
+    return out
+
+
+# A social handle in a title or name keeps the name and loses the "@" ("ft. @artist" and "ft.@artist"
+# become "ft. artist"); the person is credited, the token no longer reads as an address to the gates.
+_AT_GLUED = re.compile(r"(?<=\S)@(?=[A-Za-z0-9_])")
+# "@ name" with a space is a handle only as a long single token (same rule as PII_HANDLE), so
+# "Live @ Seoul" keeps its at sign; the release patterns need a character glued to the "@" anyway.
+_AT_LEAD = re.compile(r"@(?=[A-Za-z0-9_])|@ (?=[A-Za-z0-9_.]{12,})")
+
+
+def dehandle(s: str) -> str:
+    if "@" not in s:
+        return s
+    return _AT_LEAD.sub("", _AT_GLUED.sub(" ", s))
 
 
 _MARK = "\x00"  # stands in for a removed token until the dangling-phrase pass has run
@@ -90,10 +201,18 @@ _ENDS_WITH_MARK = re.compile(r"\x00[\s\W]*$")
 MIN_TRIMMED = 20
 
 
-def scrub_pii(s: str, trim_dangling: bool = False) -> str:
+def scrub_pii(s: str, trim_dangling: bool = False, keep_handles: bool = False) -> str:
+    """Removes links, emails, handles, domains and phone numbers. keep_handles (titles, names):
+    a handle keeps its name and loses the "@" instead of being removed."""
     s = PII_URL.sub(" " + _MARK + " ", s)
     s = PII_EMAIL.sub(" " + _MARK + " ", s)
+    if keep_handles:
+        s = dehandle(s)
     s = PII_HANDLE.sub(" " + _MARK + " ", s)
+    # what the release gates still read as an address: a truncated email ("name@gma") or a handle
+    # glued to a word ("ft.@artist"), which the two patterns above do not see
+    s = REL_PARTIAL_EMAIL_RE.sub(" " + _MARK + " ", s)
+    s = REL_PII.sub(lambda m: m.group(0) if m.group(0) in REL_ALLOW else " " + _MARK + " ", s)
     s = PII_DOMAIN.sub(" " + _MARK + " ", s)
     for a, b in reversed(_phone_spans(s)):
         s = s[:a] + " " + _MARK + " " + s[b:]
@@ -253,7 +372,20 @@ def clip_words(s: str, n: int = DESC_MAX) -> str:
 
 
 def clean_title(raw: str | None, allow=()) -> str:
-    return latin_only(scrub_pii(plain_text(raw)), allow)
+    return latin_only(scrub_pii(plain_text(raw), keep_handles=True), allow)
+
+
+def clean_name(raw: str | None) -> str:
+    """Roster show title and publisher: curated text, so only a handle's "@" and an email go
+    (a domain in a show name such as "Soompi.com" is part of the name and is left to the gate)."""
+    s = tidy(raw or "")
+    if "@" not in s:
+        return s
+    s = PII_EMAIL.sub(" ", s)
+    s = dehandle(s)
+    s = REL_PARTIAL_EMAIL_RE.sub(" ", s)
+    s = REL_PII.sub(lambda m: m.group(0) if m.group(0) in REL_ALLOW else " ", s)
+    return tidy(s)
 
 
 # Host boilerplate that carries no episode information (and mostly links, which the scrub removes anyway)
@@ -392,10 +524,18 @@ def _parse_et(data: bytes) -> dict:
         chan = next((e for e in root.iter() if _local(e.tag) == "channel"), None)
     if chan is None:
         raise ValueError("no channel")
-    out = {"explicit": "", "title": "", "desc": "", "items": []}
+    out = {"explicit": "", "title": "", "desc": "", "items": [], "image": ""}
     descs = {}
+    images = {}
     for ch in chan:
         ln = _local(ch.tag)
+        # channel cover: itunes:image href first, then RSS <image><url>
+        if ln == "image" and _is_itunes(ch.tag):
+            images.setdefault("itunes", (ch.get("href") or "").strip())
+        elif ln == "image":
+            u = next((x for x in ch if _local(x.tag) == "url"), None)
+            if u is not None:
+                images.setdefault("rss", (u.text or "").strip())
         # plain <description>, or itunes:summary / itunes:subtitle
         if ln in ("description", "summary", "subtitle") and ln not in descs and (ln == "description") != _is_itunes(ch.tag):
             descs[ln] = "".join(ch.itertext())
@@ -406,6 +546,7 @@ def _parse_et(data: bytes) -> dict:
         elif ln == "item":
             out["items"].append(_item_from_et(ch))
     out["desc"] = descs.get("description") or descs.get("summary") or descs.get("subtitle") or ""
+    out["image"] = images.get("itunes") or images.get("rss") or ""
     return out
 
 
@@ -435,6 +576,10 @@ def _parse_rx(text: str) -> dict:
     out = {"explicit": _rx_tag(head, ["itunes:explicit"]), "title": _rx_tag(head, ["title"]),
            "desc": _rx_tag(head, ["description"]) or _rx_tag(head, ["itunes:summary"]) or _rx_tag(head, ["itunes:subtitle"]),
            "items": []}
+    it_img = re.search(r"<itunes:image\b[^>]*>", head, re.I)
+    rss_img = re.search(r"<image(?:\s[^>]*)?>(.*?)</image\s*>", head, re.S | re.I)
+    out["image"] = html.unescape(_rx_attr(it_img.group(0), "href") if it_img else "") \
+        or html.unescape(_rx_tag(rss_img.group(1), ["url"]) if rss_img else "")
     for blk in _RX_ITEM.findall(text):
         encs = [{"url": html.unescape(_rx_attr(t, "url")), "type": _rx_attr(t, "type")}
                 for t in re.findall(r"<enclosure\b[^>]*>", blk, re.I)]
@@ -492,6 +637,15 @@ def episodes_from_feed(feed: dict, max_eps: int, now_ms: int, report: list | Non
         # owner ruling Dec 10: explicit items stay and carry an E mark; the key is omitted when false (smaller file)
         if _truthy_explicit(it.get("explicit")):
             ep["explicit"] = True
+        # the whole row must pass the release-gate scan. A guid that reads as an address ("123@host")
+        # is an id the app never shows, so it becomes a stable hash; anything else that still hits
+        # (an audio URL with "name@host" in it) drops the episode.
+        if release_pii_hits(ep["g"]):
+            ep["g"] = "h:" + hashlib.sha1(ep["g"].encode("utf-8")).hexdigest()[:20]
+        if release_pii_hits(to_bytes(ep).decode("utf-8")):
+            if report is not None:
+                report.append(ep["u"])
+            continue
         eps.append((ms, order, ep))
     # newest first; undated rows keep feed order after the dated ones
     eps.sort(key=lambda x: (-x[0] if x[0] else 1, x[1]))
@@ -550,13 +704,17 @@ def validate_roster(doc: dict) -> list[str]:
         if sid in ids:
             errs.append("duplicate id %s" % sid)
         ids.add(sid)
-        for k in ("title", "publisher", "lang", "feedUrl", "verified", "addedBy"):
+        # the mandatory fields of a show; everything about cover art is optional because the builder
+        # resolves and checks the cover on every run (README "Adding a show")
+        for k in ("title", "publisher", "lang", "feedUrl", "topicNote", "verified", "addedBy"):
             if not isinstance(s.get(k), str) or not s.get(k):
                 errs.append("%s: missing %s" % (sid, k))
+        if "tier" not in s:
+            errs.append("%s: missing tier" % sid)
         if not (s.get("feedUrl") or "").startswith("https://"):
             errs.append("%s: feedUrl not https" % sid)
-        # artUrl is the cover the app shows (the Apple Podcasts artwork when the show is listed there);
-        # artUrlPublisher keeps the publisher's original cover for reference and is never emitted
+        # artUrl, artUrlPublisher and appleId are optional hints for the cover-art resolver; when
+        # present they must be valid. Only the resolved artUrl is emitted.
         for k in ("link", "artUrl", "artUrlPublisher"):
             v = s.get(k, "")
             if not isinstance(v, str) or (v and not v.startswith("https://")):
@@ -643,6 +801,17 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
     n_dash = sum(body.decode("utf-8").count(c) for c in DASHES)
     if n_dash:
         errs.append("%d em/en dash characters in the file" % n_dash)
+    # the same scan the OEM release gate runs over a bundled seed (utf-8 and utf-16le); count only
+    # in the message, because a hit may be a real address and gate logs are kept
+    rel = release_pii_hits_bytes(body)
+    if rel:
+        errs.append("%d release-gate PII hits in the file" % len(rel))
+    # an empty cover on one show is tolerated (never dropped for art); on more than 10 percent of
+    # the file something systemic broke, so the previous file stays live
+    shows_ = snapshot.get("shows") or []
+    no_art = sum(1 for s in shows_ if isinstance(s, dict) and s.get("artUrl") == "")
+    if shows_ and no_art > ART_MISSING_MAX * len(shows_):
+        errs.append("%d of %d shows have no cover art (over %d percent)" % (no_art, len(shows_), int(ART_MISSING_MAX * 100)))
     if snapshot.get("schema") != 1 or snapshot.get("lang") != lang or snapshot.get("app") != roster.get("app"):
         errs.append("header mismatch")
     roster_ids = {s["id"] for s in roster["shows"]}
@@ -716,7 +885,7 @@ def gate(snapshot: dict, roster: dict, lang: str, disabled=(), max_eps: int = DE
 def build_show(s: dict, eps: list[dict], feed_desc: str = "", explicit: bool = False, allow=()) -> dict:
     # a roster "desc" override wins over the feed's channel description
     desc = clean_show_desc(s["desc"], allow) if isinstance(s.get("desc"), str) else feed_desc
-    out = {"id": s["id"], "title": tidy(s["title"]), "publisher": tidy(s["publisher"]), "lang": s["lang"], "desc": desc,
+    out = {"id": s["id"], "title": clean_name(s["title"]), "publisher": clean_name(s["publisher"]), "lang": s["lang"], "desc": desc,
            "feedUrl": s["feedUrl"], "link": s.get("link") or "", "artUrl": s.get("artUrl") or "",
            "le": max((e["ms"] for e in eps), default=0), "episodes": eps}
     if explicit:
@@ -724,11 +893,17 @@ def build_show(s: dict, eps: list[dict], feed_desc: str = "", explicit: bool = F
     return out
 
 
+def show_pii(show: dict) -> list[str]:
+    """Release-gate hits in a show's own fields (episodes are checked row by row when parsed)."""
+    return release_pii_hits(to_bytes({k: v for k, v in show.items() if k != "episodes"}).decode("utf-8"))
+
+
 def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: dict | None = None,
-            state: dict | None = None, disabled=(), log=print) -> tuple[dict, dict, set]:
+            state: dict | None = None, disabled=(), log=print, feed_art: dict | None = None) -> tuple[dict, dict, set]:
     """Fetches every show once. Returns ({id: show json}, new state, ids of channel-explicit shows).
 
-    max_eps is the largest per-show count any language file may carry; snapshot_for trims per position."""
+    max_eps is the largest per-show count any language file may carry; snapshot_for trims per position.
+    feed_art, when given, receives {id: the feed's own cover URL} for the cover-art resolver."""
     prev_shows = prev_shows or {}
     state = state if state is not None else {"schema": 1, "shows": {}}
     st = state.setdefault("shows", {})
@@ -754,10 +929,24 @@ def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: 
             is_explicit = _truthy_explicit(feed.get("explicit"))
             if is_explicit:
                 explicit.add(sid)
-            eps = episodes_from_feed(feed, max_eps, now_ms, allow=allow)
+            if feed_art is not None:
+                feed_art[sid] = https_url(feed.get("image"))
+            dropped = []
+            eps = episodes_from_feed(feed, max_eps, now_ms, dropped, allow=allow)
+            if dropped:
+                log("  PII  %s: %d episode(s) dropped, the release-gate scan still hit the row" % (sid, len(dropped)))
             rec.update({"failedSince": None, "lastOk": now_ms})
             if eps:
-                out[sid] = build_show(s, eps, clean_show_desc(feed.get("desc"), allow), is_explicit, allow)
+                show = build_show(s, eps, clean_show_desc(feed.get("desc"), allow), is_explicit, allow)
+                if show["desc"] and release_pii_hits(show["desc"]):
+                    # a channel description is optional text: blank it rather than lose the show
+                    log("  PII  %s: show description blanked, the release-gate scan hit it" % sid)
+                    show["desc"] = ""
+                if show_pii(show):
+                    # count only: the hit itself may be a real address and CI logs are kept
+                    log("  DROP %s: release-gate PII scan hits the show fields (%d)" % (sid, len(show_pii(show))))
+                    continue
+                out[sid] = show
                 log("  ok   %-28s %2d eps (%s)%s" % (sid, len(eps), feed.get("parser"), " E" if is_explicit else ""))
             else:
                 log("  DROP %s: no playable episodes" % sid)
@@ -768,10 +957,19 @@ def collect(roster: dict, max_eps: int, now_ms: int, fetcher=fetch, prev_shows: 
             ps = dict(prev_shows[sid])
             # files published before a hygiene rule existed must not fail today's gate
             ps["episodes"] = [dict(e, t=tidy(e["t"]), d=tidy(e["d"])) for e in ps["episodes"]]
+            # titles published before the handle rule keep the name, lose the "@"; rows that would
+            # still fail the release-gate scan are not carried
+            ps["episodes"] = [e for e in (dict(e, t=clean_title(e["t"], allow)) if "@" in e["t"] else e for e in ps["episodes"])
+                              if len(e["t"]) >= MIN_TITLE and not release_pii_hits(to_bytes(e).decode("utf-8"))]
             ps["desc"] = tidy(ps.get("desc") or "")
+            if release_pii_hits(ps["desc"]):
+                ps["desc"] = ""
             # roster fields win so a rename or art change still lands during an outage
             # carried shows keep their previous desc (older snapshots had none)
             ps.update({k: v for k, v in build_show(s, ps["episodes"], ps.get("desc") or "", allow=allow).items() if k != "episodes"})
+            if not ps["episodes"] or show_pii(ps):
+                log("  FAIL %s: %s (carry-over refused by the release-gate PII scan)" % (sid, err))
+                continue
             out[sid] = ps
             log("  CARRY %s: %s (failing since %s)" % (sid, err, dt.datetime.fromtimestamp(since / 1000, dt.timezone.utc).date()))
         else:
@@ -793,6 +991,311 @@ def snapshot_for(roster: dict, lang: str, shows: dict, now_ms: int, top_eps: int
                 s = dict(s, episodes=eps, le=max((e["ms"] for e in eps), default=0))
             picked.append(s)
     return {"schema": 1, "app": roster["app"], "lang": lang, "at": now_ms, "shows": picked}
+
+# ---------------------------------------------------------------- cover art
+#
+# Owner requirement Dec 10: covers are always filled and stay filled when shows are added or a
+# publisher changes its artwork, with nobody editing art URLs by hand. So every run resolves each
+# show's cover from live sources and uses a URL only after a cheap GET proved it serves an image.
+# Order: Apple (lookup by appleId, or found once by feed URL), the feed's own cover, the roster's
+# artUrl then artUrlPublisher, then the cover the show had in the previous published file.
+
+APPLE_LOOKUP = "https://itunes.apple.com/lookup?id=%s&entity=podcast"
+APPLE_SEARCH = "https://itunes.apple.com/search?"
+APPLE_BATCH = 100            # ids per lookup call (Apple's documented ceiling is higher; 100 keeps URLs short)
+APPLE_GAP_S = 1.5            # between Apple calls: the public API allows about 20 per minute
+APPLE_MAX_SEARCHES = 30      # per run; a bigger batch of hand-added shows finishes on the next runs
+APPLE_SEARCH_RETRY_MS = 7 * DAY_MS
+ART_TTL_MS = 7 * DAY_MS
+ART_JITTER_MS = DAY_MS       # spreads the weekly re-checks over a day of runs instead of one run
+ART_BAD_RETRY_MS = DAY_MS    # a failed candidate is tried again after a day, not on every run
+ART_MISSING_MAX = 0.10
+ART_SOURCES = ("apple", "feed", "roster", "carry")
+ART_IMAGE_TYPES = ("application/octet-stream", "binary/octet-stream")  # besides image/*
+
+
+class AppleUnavailable(Exception):
+    pass
+
+
+def _apple_get_json(url: str):
+    import requests
+
+    last = None
+    for attempt in range(ATTEMPTS):
+        try:
+            r = requests.get(url, headers={"User-Agent": UA, "Accept": "application/json"}, timeout=TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - retried once, then Apple is skipped for the run
+            last = e
+        else:
+            if r.status_code in (403, 429):
+                # throttled or blocked: a retry only deepens the block
+                raise AppleUnavailable("HTTP %d" % r.status_code)
+            if r.status_code == 200:
+                try:
+                    return r.json()
+                except ValueError as e:
+                    last = e
+            else:
+                last = IOError("HTTP %d" % r.status_code)
+        if attempt + 1 < ATTEMPTS:
+            time.sleep(2)
+    raise AppleUnavailable(str(last)[:160])
+
+
+def is_mz(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "mzstatic.com" or host.endswith(".mzstatic.com")
+
+
+def mz_variant(url: str, px: int) -> str:
+    """mzstatic serves any size by the last path segment (".../600x600bb.jpg")."""
+    return url.rsplit("/", 1)[0] + "/%dx%dbb.jpg" % (px, px)
+
+
+def apple_art_url(raw: str | None) -> str:
+    u = https_url(raw)
+    return mz_variant(u, 600) if u and is_mz(u) else u
+
+
+def canon_feed(url: str | None) -> str:
+    """Feed identity for matching: host lower-case, scheme, query and trailing slash ignored."""
+    p = urllib.parse.urlsplit((url or "").strip())
+    host = (p.hostname or "").lower()
+    return host + p.path.rstrip("/") if host else ""
+
+
+class AppleClient:
+    """Apple iTunes Search API with spacing and a run-wide off switch: after a 403, 429 or repeated
+    failure no further Apple call is made this run and every show falls back to its other sources."""
+
+    def __init__(self, get_json=None, sleep=time.sleep, clock=time.monotonic, log=print):
+        self.get_json = get_json or _apple_get_json
+        self.sleep, self.clock, self.log = sleep, clock, log
+        self.down = False
+        self.calls = {"lookup": 0, "search": 0}
+        self._last = None
+
+    def _get(self, kind: str, url: str):
+        if self.down:
+            return None
+        if self._last is not None:
+            wait = APPLE_GAP_S - (self.clock() - self._last)
+            if wait > 0:
+                self.sleep(wait)
+        self.calls[kind] += 1
+        try:
+            data = self.get_json(url)
+        except Exception as e:  # noqa: BLE001 - any failure switches Apple off for this run
+            data = None
+            self.log("  apple %s: %s; Apple skipped for the rest of this run" % (kind, str(e)[:120]))
+        finally:
+            self._last = self.clock()
+        if not isinstance(data, dict):
+            self.down = True
+            return None
+        return data
+
+    def lookup(self, ids) -> tuple[dict, set]:
+        """({appleId: 600 px artwork URL}, ids Apple answered for). An answered id without a
+        result is no longer listed; an unanswered id keeps its last known artwork."""
+        found, answered = {}, set()
+        ids = sorted(set(ids))
+        for i in range(0, len(ids), APPLE_BATCH):
+            chunk = ids[i:i + APPLE_BATCH]
+            data = self._get("lookup", APPLE_LOOKUP % ",".join(str(x) for x in chunk))
+            if data is None:
+                break
+            answered.update(chunk)
+            want = set(chunk)
+            for r in data.get("results") or []:
+                cid = r.get("collectionId") or r.get("trackId")
+                art = apple_art_url(r.get("artworkUrl600"))
+                if cid in want and art:
+                    found[cid] = art
+        return found, answered
+
+    def search(self, title: str, feed_url: str):
+        """The appleId whose feedUrl is this feed, 0 when Apple has none, None when Apple did not answer.
+        Only the US storefront is asked (never tw, hk or mo)."""
+        q = urllib.parse.urlencode({"media": "podcast", "entity": "podcast", "term": title,
+                                    "country": "US", "limit": 25})
+        data = self._get("search", APPLE_SEARCH + q)
+        if data is None:
+            return None
+        want = canon_feed(feed_url)
+        for r in data.get("results") or []:
+            cid = r.get("collectionId")
+            if type(cid) is int and cid > 0 and want and canon_feed(r.get("feedUrl")) == want:
+                return cid
+        return 0
+
+
+def verify_image(url: str) -> bool:
+    """True when a GET answers with image bytes. mzstatic: the small 200 px variant (cheap and the
+    size the app asks for first); elsewhere the first 2 KB only."""
+    import requests
+
+    target = mz_variant(url, 200) if is_mz(url) else url
+    headers = {"User-Agent": UA, "Accept": "image/*"}
+    if not is_mz(url):
+        headers["Range"] = "bytes=0-2047"
+    for attempt in range(ATTEMPTS):
+        try:
+            with requests.get(target, headers=headers, timeout=TIMEOUT_S, stream=True, allow_redirects=True) as r:
+                # 206 is the normal answer to a Range request
+                if r.status_code in (200, 206):
+                    ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if not (ct.startswith("image/") or ct in ART_IMAGE_TYPES):
+                        return False
+                    return bool(next(r.iter_content(2048), b""))
+                if r.status_code < 500 and r.status_code != 429:
+                    return False  # 4xx is an answer, not a hiccup
+        except Exception:  # noqa: BLE001 - retried once, then the candidate falls through
+            pass
+        if attempt + 1 < ATTEMPTS:
+            time.sleep(1)
+    return False
+
+
+def art_ttl(url: str) -> int:
+    jitter = int(hashlib.sha1(url.encode("utf-8")).hexdigest()[:8], 16) % ART_JITTER_MS
+    return ART_TTL_MS - jitter
+
+
+def _art_ok_url(u: str) -> str:
+    u = https_url(u)
+    if not u or REGION_TLD.search(u) or release_pii_hits(u):
+        return ""
+    return u
+
+
+def resolve_art(roster: dict, shows: dict, feed_art: dict, prev_shows: dict, state: dict, now_ms: int,
+                apple: AppleClient, verifier=None, log=print) -> dict:
+    """Picks a verified cover for every show in `shows`. Returns {"art": {id: url or ""},
+    "source": {id: source}, "fresh": ids verified by a request this run, "checks": request count}.
+    Updates state["art"]; a missing or malformed record only means more checks."""
+    verifier = verifier or verify_image
+    st = state.get("art")
+    if not isinstance(st, dict):
+        st = {}
+    by_id = {s["id"]: s for s in roster["shows"]}
+    # records of shows that left the roster go; malformed records start over
+    st = {k: v for k, v in st.items() if k in by_id and isinstance(v, dict)}
+    state["art"] = st
+    ids = [i for i in by_id if i in shows]
+    recs = {i: st.setdefault(i, {}) for i in ids}
+
+    def valid_id(v):
+        return type(v) is int and v > 0
+
+    # 1b. a show without appleId: find it once by feed URL, remember the hit or the miss for a week
+    n_search = 0
+    for i in ids:
+        s, rec = by_id[i], recs[i]
+        if valid_id(s.get("appleId")):
+            rec["appleId"] = s["appleId"]
+            continue
+        if valid_id(rec.get("appleId")):
+            continue
+        searched = rec.get("appleSearchedAt")
+        if isinstance(searched, int) and now_ms - searched < APPLE_SEARCH_RETRY_MS:
+            continue
+        if n_search >= APPLE_MAX_SEARCHES or apple.down:
+            continue
+        n_search += 1
+        hit = apple.search(s["title"], s["feedUrl"])
+        if hit is None:
+            continue
+        rec["appleId"] = hit or None
+        rec["appleSearchedAt"] = now_ms
+        if hit:
+            log("  apple: %s matched by feed URL (id %d)" % (i, hit))
+
+    # 1a. one batched lookup picks up artwork changes
+    aids = {i: recs[i]["appleId"] for i in ids if valid_id(recs[i].get("appleId"))}
+    found, answered = apple.lookup(aids.values()) if aids else ({}, set())
+
+    def candidates(i):
+        s, rec, aid = by_id[i], recs[i], aids.get(i)
+        out = []
+        if aid in found:
+            rec["appleUrl"] = found[aid]
+            out.append((found[aid], "apple"))
+        elif aid and aid not in answered:
+            # Apple did not answer this run: keep its last known artwork rather than switch covers
+            last = rec.get("appleUrl") if isinstance(rec.get("appleUrl"), str) else ""
+            if not last and is_mz(s.get("artUrl") or ""):
+                last = s["artUrl"]
+            out.append((last, "apple"))
+        out.append((feed_art.get(i) or "", "feed"))
+        out.append((s.get("artUrl") or "", "roster"))
+        out.append((s.get("artUrlPublisher") or "", "roster"))
+        out.append(((prev_shows.get(i) or {}).get("artUrl") or "", "carry"))
+        seen, uniq = set(), []
+        for u, src in out:
+            u = _art_ok_url(u) if isinstance(u, str) else ""
+            if u and u not in seen:
+                seen.add(u)
+                uniq.append((u, src))
+        return uniq
+
+    cand = {i: candidates(i) for i in ids}
+
+    def walk(i):
+        rec = recs[i]
+        bad = rec.get("bad") if isinstance(rec.get("bad"), dict) else {}
+        keep_bad, checks = {}, 0
+        chosen = ("", "", False)
+        for url, src in cand[i]:
+            at = rec.get("verifiedAt")
+            if rec.get("url") == url and isinstance(at, int) and now_ms - at < art_ttl(url):
+                chosen = (url, src, False)  # verified within the week: no request
+                break
+            b = bad.get(url)
+            if isinstance(b, int) and now_ms - b < ART_BAD_RETRY_MS:
+                keep_bad[url] = b
+                continue
+            checks += 1
+            try:
+                ok = bool(verifier(url))
+            except Exception:  # noqa: BLE001 - a crashing check is a failed check
+                ok = False
+            if ok:
+                rec["url"], rec["verifiedAt"] = url, now_ms
+                chosen = (url, src, True)
+                break
+            keep_bad[url] = now_ms
+            if rec.get("url") == url:
+                rec["url"], rec["verifiedAt"] = "", 0
+        if keep_bad:
+            rec["bad"] = keep_bad
+        else:
+            rec.pop("bad", None)
+        if chosen[0]:
+            rec["source"] = chosen[1]
+        rec.setdefault("appleId", None)
+        rec.setdefault("appleSearchedAt", None)
+        return chosen, checks
+
+    with ThreadPoolExecutor(PARALLEL) as ex:  # at most PARALLEL checks in flight
+        results = dict(zip(ids, ex.map(walk, ids)))
+    art = {i: r[0][0] for i, r in results.items()}
+    for i in ids:
+        if not art[i]:
+            log("ART MISSING %s" % i)
+    return {"art": art, "source": {i: r[0][1] for i, r in results.items() if r[0][0]},
+            "fresh": {i for i, r in results.items() if r[0][2]},
+            "checks": sum(r[1] for r in results.values())}
+
+
+def art_summary(lang: str, snap: dict, res: dict) -> str:
+    ids = [s["id"] for s in snap["shows"]]
+    by_src = {k: sum(1 for i in ids if res["source"].get(i) == k and res["art"].get(i)) for k in ART_SOURCES}
+    with_art = sum(1 for i in ids if res["art"].get(i))
+    return "art %s: %d shows, %d with art (apple %d, feed %d, roster %d, carry %d), %d missing, %d verified this run" % (
+        lang, len(ids), with_art, by_src["apple"], by_src["feed"], by_src["roster"], by_src["carry"],
+        len(ids) - with_art, sum(1 for i in ids if i in res["fresh"]))
 
 # ---------------------------------------------------------------- storage
 
@@ -908,7 +1411,8 @@ def _same_content(a: dict | None, b: dict) -> bool:
 
 def run(roster_path: str, out_dir: str | None, publish: bool, seed_dir: str | None, max_eps: int,
         prev_dir: str | None = None, fetcher=fetch, now_ms: int | None = None, store=None, log=print,
-        tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP) -> int:
+        tail_eps: int = DEFAULT_TAIL_EPISODES, top: int = DEFAULT_TOP, apple_get=None, verifier=None,
+        sleep=time.sleep) -> int:
     with open(roster_path, encoding="utf-8") as fh:
         roster = json.load(fh)
     errs = validate_roster(roster)
@@ -922,14 +1426,29 @@ def run(roster_path: str, out_dir: str | None, publish: bool, seed_dir: str | No
         store = R2Store(app) if publish else LocalStore(out_dir or os.path.join("out", "cast", app))
     prev_store = LocalStore(prev_dir) if prev_dir else (store if publish else None)
     prev_man, prev_snaps, prev_shows = load_prev(prev_store) if prev_store else (None, {}, {})
-    state = (_json_or_none(prev_store.get("state.json")) if prev_store else None) or {"schema": 1, "shows": {}, "retired": {}}
+    state = (_json_or_none(prev_store.get("state.json")) if prev_store else None)
+    if not isinstance(state, dict):  # missing or corrupt: start over (art is then re-verified, slower)
+        state = {"schema": 1, "shows": {}, "retired": {}}
+    for k in ("shows", "retired", "art"):
+        if not isinstance(state.get(k), dict):
+            state[k] = {}
 
     log("[%s] %d shows, langs %s" % (app, len(roster["shows"]), ",".join(roster["langs"])))
-    shows, state, explicit = collect(roster, max(max_eps, tail_eps), now_ms, fetcher, prev_shows, state, ks["disabledShows"], log)
+    feed_art = {}
+    shows, state, explicit = collect(roster, max(max_eps, tail_eps), now_ms, fetcher, prev_shows, state, ks["disabledShows"],
+                                     log, feed_art=feed_art)
+    apple = AppleClient(apple_get, sleep=sleep, log=log)
+    art_res = resolve_art(roster, shows, feed_art, prev_shows, state, now_ms, apple, verifier, log)
+    for sid in shows:
+        shows[sid] = dict(shows[sid], artUrl=art_res["art"].get(sid, ""))
+    log("art requests: apple lookup %d, apple search %d, image checks %d"
+        % (apple.calls["lookup"], apple.calls["search"], art_res["checks"]))
+    art_missing = sorted(sid for sid in shows if not art_res["art"].get(sid))
 
     files, failed, seeds = {}, [], {}
     for lang in roster["langs"]:
         snap = snapshot_for(roster, lang, shows, now_ms, max_eps, tail_eps, top)
+        log(art_summary(lang, snap, art_res))
         reasons = gate(snap, roster, lang, ks["disabledShows"], max_eps, tail_eps, top)
         if reasons:
             failed.append(lang)
@@ -975,6 +1494,16 @@ def run(roster_path: str, out_dir: str | None, publish: bool, seed_dir: str | No
             log("seed %s.json %d bytes" % (lang, len(body)))
     if explicit:
         log("channel-explicit (kept, marked): %s" % ", ".join(sorted(explicit)))
+    # run summary: a show without a verified cover is never silent
+    if art_missing:
+        log("ART MISSING total: %d of %d shows without a verified cover: %s"
+            % (len(art_missing), len(shows), ", ".join(art_missing)))
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # an annotation on the run page, outside the collapsed per-roster log group
+            log("::warning title=cast art %s::%d show(s) without a verified cover: %s"
+                % (app, len(art_missing), ", ".join(art_missing)))
+    else:
+        log("art: all %d shows have a verified cover" % len(shows))
     if failed:
         log("FAILED languages: %s" % ", ".join(failed))
         return 1
@@ -1015,8 +1544,63 @@ _GOOD_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 def _fixture_roster() -> dict:
     return {"schema": 1, "app": "selftest", "topic": "kpop", "langs": {"en": ["a", "b"]},
             "shows": [{"id": i, "title": "Show " + i.upper(), "publisher": "Pub", "lang": "en",
-                       "feedUrl": "https://example.com/%s.xml" % i, "link": "", "artUrl": "",
-                       "topicNote": "x", "verified": "2026-12-09", "addedBy": "harvest"} for i in ("a", "b")]}
+                       "feedUrl": "https://example.com/%s.xml" % i, "link": "", "artUrl": "https://example.com/%s.jpg" % i,
+                       "tier": 1, "topicNote": "x", "verified": "2026-12-09", "addedBy": "harvest"} for i in ("a", "b")]}
+
+
+def _selftest_art_and_handles(roster: dict, now: int, results: list) -> None:
+    """Cover art resolution with injected network, and the release-gate PII rules."""
+    import copy
+
+    def rep(name, ok, detail):
+        results.append(ok)
+        print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, detail))
+
+    mz_old = "https://is1-ssl.mzstatic.com/image/thumb/P/v4/o/old.jpg/600x600bb.jpg"
+    mz_new = "https://is1-ssl.mzstatic.com/image/thumb/P/v4/n/new.jpg/100x100bb.jpg"
+    r = copy.deepcopy(roster)
+    r["shows"][0].update(appleId=11, artUrl=mz_old)
+    del r["shows"][1]["artUrl"]  # b: no appleId, no art: the feed cover must fill it
+    shows = {"a": {}, "b": {}}
+    feed_art = {"a": "https://cdn.example.com/a-feed.jpg", "b": "https://cdn.example.com/b-feed.jpg"}
+    checked = []
+
+    def apple_ok(url):
+        if "lookup" in url:
+            return {"results": [{"collectionId": 11, "artworkUrl600": mz_new}]}
+        return {"results": []}
+    state = {}
+    res = resolve_art(r, shows, feed_art, {}, state, now, AppleClient(apple_ok, sleep=lambda s: None, log=lambda *_: None),
+                      lambda u: checked.append(u) or True, log=lambda *_: None)
+    want_a = mz_new.rsplit("/", 1)[0] + "/600x600bb.jpg"
+    rep("art: Apple change + feed fill", res["art"] == {"a": want_a, "b": feed_art["b"]}
+        and res["source"] == {"a": "apple", "b": "feed"}, res["art"])
+    checked.clear()
+    res2 = resolve_art(r, shows, feed_art, {}, state, now + DAY_MS,
+                       AppleClient(lambda u: (_ for _ in ()).throw(AppleUnavailable("HTTP 429")), sleep=lambda s: None,
+                                   log=lambda *_: None), lambda u: checked.append(u) or True, log=lambda *_: None)
+    rep("art: Apple down keeps art, cached", res2["art"] == res["art"] and not checked, "%d checks" % len(checked))
+    res3 = resolve_art(r, shows, {}, {}, {}, now, AppleClient(apple_ok, sleep=lambda s: None, log=lambda *_: None),
+                       lambda u: False, log=lambda *_: None)
+    snap = snapshot_for(r, "en", {k: dict(v, artUrl=res3["art"][k]) for k, v in
+                                  collect(r, 20, now, fetcher=lambda u: _GOOD_FEED, log=lambda *_: None)[0].items()}, now)
+    errs = gate(snap, r, "en")
+    rep("art: none verifies, kept + gated", [s["artUrl"] for s in snap["shows"]] == ["", ""]
+        and any("cover art" in e for e in errs), errs[:1])
+    for name, raw, want in (("handle: ft. @artist in title", "Live (ft. @some_artist)", "Live (ft. some_artist)"),
+                            ("handle: glued ft.@artist", "Live (ft.@some_artist)", "Live (ft. some_artist)"),
+                            ("handle: @handle at title start", "@kpopfan talks comebacks", "kpopfan talks comebacks"),
+                            ("handle: then punctuation", "Thanks @guest_one! Part 2", "Thanks guest_one! Part 2"),
+                            ("email in title removed", "Mail fan.mail@example.com now", "Mail now"),
+                            ("title without @ unchanged", "BTS live in Seoul, part 2", "BTS live in Seoul, part 2")):
+        got = clean_title(raw)
+        rep(name, got == want and not release_pii_hits(got), repr(got))
+    bad = copy.deepcopy(snap)
+    for s in bad["shows"]:
+        s["artUrl"] = "https://example.com/x.jpg"
+    rep("gate: art control passes", not gate(bad, r, "en"), gate(bad, r, "en")[:1])
+    bad["shows"][0]["episodes"][0]["t"] = "Guest ft.@someone"
+    rep("gate: release-gate PII in a title", any("release-gate" in e for e in gate(bad, r, "en")), gate(bad, r, "en")[:1])
 
 
 def selftest() -> int:
@@ -1155,6 +1739,7 @@ def selftest() -> int:
         errs = [e for e in validate_roster(r2) if e not in base_errs]
         ok = (not errs) == want_ok; results.append(ok)
         print("%s %-34s %s" % ("PASS" if ok else "FAIL", name, "accepted" if not errs else "rejected: " + errs[0][:70]))
+    _selftest_art_and_handles(roster, now, results)
     print("selftest: %d/%d" % (sum(results), len(results)))
     return 0 if all(results) else 1
 

@@ -2,22 +2,40 @@ name: Publish cast snapshots
 
 on:
   schedule:
-    # Every 3 hours at an odd minute, away from the top-of-hour cron crowd.
+    # SECOND path only. Dec 9 to 10 2026: after the two manual runs of Dec 9 no schedule event
+    # arrived for 10 hours (18:37Z, 21:37Z and 00:37Z all missed; the article baker in this repo saw
+    # its last schedule event at 15:31Z too, and bake.yml documents events 96 to 383 minutes apart).
+    # GitHub delivers schedule events best effort, so this workflow keeps ITSELF going (below).
     - cron: '37 */3 * * *'
   workflow_dispatch:
+    inputs:
+      loop_minutes:
+        description: 'How long this run keeps publishing (a pass every 180 minutes). 0 = one pass. Empty = 330.'
+        required: false
+        default: '330'
+      rearm:
+        description: 'Dispatch the next run when this one ends (the self-sustaining chain). Set false to stop the chain.'
+        required: false
+        default: 'true'
 
 concurrency:
   # One publisher at a time per bucket prefix; a queued run waits instead of cancelling a live upload.
+  # While a looping run is live, a schedule event becomes a PENDING run, and GitHub cancels an older
+  # pending run when a newer one arrives (the re-arm dispatch). Cancelled runs in the list are
+  # therefore expected; there is never more than one running and one pending run.
   group: cast
   cancel-in-progress: false
 
+# actions: write lets the job dispatch the next run of this workflow (the re-arm step).
 permissions:
   contents: read
+  actions: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Must exceed loop_minutes plus one full pass (about 10 minutes). GitHub's ceiling is 360.
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
 
@@ -29,22 +47,51 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Build and publish every roster
+      - name: Build and publish every roster (a pass every 180 minutes)
         id: cast
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
           R2_BUCKET: halcyon-news-tts
+          LOOP_MINUTES_IN: ${{ github.event.inputs.loop_minutes }}
+          INTERVAL_MINUTES: '180'
         run: |
-          # One app's failure must not stop the others, so collect the worst exit code and report it below.
-          worst=0
-          for roster in cast/rosters/*.cast.json; do
-            echo "::group::${roster}"
-            python cast/cast_snapshot.py --roster "${roster}" --publish || { rc=$?; echo "${roster} exited ${rc}"; worst=${rc}; }
-            echo "::endgroup::"
+          # A schedule event has no inputs: it loops for the default window like a dispatched run.
+          LOOP_MINUTES="${LOOP_MINUTES_IN:-330}"
+          deadline=$(( $(date +%s) + LOOP_MINUTES * 60 ))
+          worst=0; n=0
+          while :; do
+            n=$(( n + 1 ))
+            pass_start=$(date +%s)
+            echo "cast pass ${n} at $(date -u +%H:%M:%SZ)"
+            # One app's failure must not stop the others, so collect the worst exit code and report it below.
+            for roster in cast/rosters/*.cast.json; do
+              echo "::group::pass ${n} ${roster}"
+              python cast/cast_snapshot.py --roster "${roster}" --publish || { rc=$?; echo "${roster} exited ${rc}"; worst=${rc}; }
+              echo "::endgroup::"
+            done
+            elapsed=$(( $(date +%s) - pass_start ))
+            nap=$(( INTERVAL_MINUTES * 60 - elapsed ))
+            [ "${nap}" -lt 60 ] && nap=60
+            # The next pass would end after the window: stop here and let the re-arm step start a
+            # fresh run, which publishes at once (so the cadence stays about 3 hours).
+            if [ $(( $(date +%s) + nap )) -ge "${deadline}" ]; then break; fi
+            echo "pass ${n} took ${elapsed}s; sleeping ${nap}s"
+            sleep "${nap}"
           done
+          echo "cast passes=${n} worst exit=${worst}"
           echo "rc=${worst}" >> "$GITHUB_OUTPUT"
+
+      # The schedule above is unreliable, so each run dispatches the next one when it ends, whether
+      # its passes were green or not (a refused file keeps the previous one live; the chain must not
+      # die with it). workflow_dispatch is the event GITHUB_TOKEN may trigger. Not on cancel, so a
+      # cancelled run (or a dispatch with rearm=false) is the way to stop the chain.
+      - name: Re-arm (dispatch the next run)
+        if: ${{ !cancelled() && github.event.inputs.rearm != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run cast.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}"
 
       - name: Fail when any snapshot was refused
         if: steps.cast.outputs.rc != '0'

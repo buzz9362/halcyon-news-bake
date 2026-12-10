@@ -56,7 +56,7 @@ def eps_of(data: bytes, n=20):
 def roster(ids=("aa", "bb", "cc")):
     return {"schema": 1, "app": "t-app", "topic": "kpop", "langs": {"en": list(ids), "es": list(ids)},
             "shows": [{"id": i, "title": "Show " + i, "publisher": "Pub", "lang": "en", "feedUrl": "https://example.com/%s.xml" % i,
-                       "link": "", "artUrl": "https://img.example.com/%s.jpg" % i, "topicNote": "k", "verified": "2026-12-09",
+                       "link": "", "artUrl": "https://img.example.com/%s.jpg" % i, "tier": 1, "topicNote": "k", "verified": "2026-12-09",
                        "addedBy": "harvest"} for i in ids]}
 
 
@@ -395,7 +395,9 @@ class RunAndManifest(unittest.TestCase):
             json.dump(roster(), fh)
         out = os.path.join(tmp, "out")
         seed = os.path.join(tmp, "seed")
-        code = cs.run(rp, out, False, seed, 20, prev_dir=out, fetcher=fetcher, now_ms=now, log=lambda *_: None)
+        # cover art: Apple answers nothing, every image check passes (no network in unit tests)
+        code = cs.run(rp, out, False, seed, 20, prev_dir=out, fetcher=fetcher, now_ms=now, log=lambda *_: None,
+                      apple_get=lambda u: {"results": []}, verifier=lambda u: True, sleep=lambda s: None)
         with open(os.path.join(out, "manifest.json"), encoding="utf-8") as fh:
             return code, out, seed, json.load(fh)
 
@@ -572,6 +574,350 @@ class AllowScripts(unittest.TestCase):
         for v in (["Hangul"], "Devanagari", [], ["Devanagari", 1]):
             r = roster(); r["allowScripts"] = v
             self.assertTrue(cs.validate_roster(r), v)
+
+
+MZ_OLD = "https://is1-ssl.mzstatic.com/image/thumb/P/v4/o/old.jpg/600x600bb.jpg"
+MZ_NEW = "https://is1-ssl.mzstatic.com/image/thumb/P/v4/n/new.jpg/600x600bb.jpg"
+
+
+class FakeApple:
+    """Stands in for the iTunes API: art by id for lookups, results by title for searches."""
+
+    def __init__(self, art=None, search=None, fail=None):
+        self.art, self.search, self.fail, self.urls = art or {}, search or {}, fail, []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        if self.fail:
+            raise self.fail
+        if "/lookup?" in url:
+            ids = [int(x) for x in url.split("id=")[1].split("&")[0].split(",")]
+            return {"results": [{"collectionId": i, "artworkUrl600": self.art[i]} for i in ids if i in self.art]}
+        return {"results": self.search.get(url, [])}
+
+
+class Checker:
+    def __init__(self, bad=()):
+        self.bad, self.calls = set(bad), []
+
+    def __call__(self, url):
+        self.calls.append(url)
+        return url not in self.bad
+
+
+def art_roster():
+    r = roster(("aa", "bb", "cc"))
+    r["shows"][0].update(appleId=101, artUrl=MZ_OLD)
+    r["shows"][1].update(appleId=102)
+    del r["shows"][2]["artUrl"]  # cc: added by hand, feed only
+    return r
+
+
+def resolve(r, apple, checker, state=None, feed_art=None, prev=None, now=NOW):
+    state = {} if state is None else state
+    shows = {s["id"]: {} for s in r["shows"]}
+    fa = {"aa": "https://cdn.example.com/aa-feed.jpg", "bb": "https://cdn.example.com/bb-feed.jpg",
+          "cc": "https://cdn.example.com/cc-feed.jpg"} if feed_art is None else feed_art
+    client = cs.AppleClient(apple, sleep=lambda s: None, log=lambda *_: None)
+    return cs.resolve_art(r, shows, fa, prev or {}, state, now, client, checker, log=lambda *_: None), state, client
+
+
+class CoverArt(unittest.TestCase):
+    def test_apple_lookup_updates_changed_artwork(self):
+        new_raw = MZ_NEW.replace("600x600bb", "100x100bb")
+        res, state, client = resolve(art_roster(), FakeApple({101: new_raw}), Checker())
+        self.assertEqual(res["art"]["aa"], MZ_NEW)  # normalized to 600x600bb.jpg
+        self.assertEqual(res["source"]["aa"], "apple")
+        self.assertEqual(state["art"]["aa"]["url"], MZ_NEW)
+        self.assertEqual(client.calls["lookup"], 1)
+        # bb is no longer listed in Apple: the feed cover takes over
+        self.assertEqual((res["art"]["bb"], res["source"]["bb"]), ("https://cdn.example.com/bb-feed.jpg", "feed"))
+
+    def test_lookup_batches_of_100_with_spacing(self):
+        ids = tuple("s%d" % i for i in range(205))
+        r = roster(ids)
+        for n, s in enumerate(r["shows"]):
+            s["appleId"] = 1000 + n
+        slept = []
+        client = cs.AppleClient(FakeApple(), sleep=slept.append, clock=lambda: 0.0, log=lambda *_: None)
+        cs.resolve_art(r, {i: {} for i in ids}, {}, {}, {}, NOW, client, Checker(), log=lambda *_: None)
+        self.assertEqual(client.calls["lookup"], 3)
+        self.assertEqual(slept, [cs.APPLE_GAP_S, cs.APPLE_GAP_S])
+
+    def test_lookup_failure_keeps_previous_art(self):
+        r = art_roster()
+        res1, state, _ = resolve(r, FakeApple({101: MZ_NEW, 102: MZ_OLD}), Checker())
+        chk = Checker()
+        down = FakeApple(fail=cs.AppleUnavailable("HTTP 429"))
+        res2, state, client = resolve(r, down, chk, state=state, now=NOW + cs.DAY_MS)
+        self.assertEqual(res2["art"], res1["art"])
+        self.assertEqual(chk.calls, [])           # all cached
+        self.assertEqual(len(down.urls), 1)       # one refused call, then Apple is off for the run
+        self.assertTrue(client.down)
+
+    def test_lookup_failure_first_run_uses_roster_apple_art(self):
+        res, _, _ = resolve(art_roster(), FakeApple(fail=cs.AppleUnavailable("timeout")), Checker())
+        self.assertEqual((res["art"]["aa"], res["source"]["aa"]), (MZ_OLD, "apple"))
+
+    def test_show_without_apple_id_gets_feed_cover_and_search_is_cached(self):
+        r = art_roster()
+        apple = FakeApple({101: MZ_OLD, 102: MZ_OLD})
+        res, state, client = resolve(r, apple, Checker())
+        self.assertEqual((res["art"]["cc"], res["source"]["cc"]), ("https://cdn.example.com/cc-feed.jpg", "feed"))
+        self.assertEqual(client.calls["search"], 1)
+        self.assertIn("country=US", [u for u in apple.urls if "/search?" in u][0])
+        self.assertIsNone(state["art"]["cc"]["appleId"])
+        _, _, client2 = resolve(r, apple, Checker(), state=state, now=NOW + 6 * cs.DAY_MS)
+        self.assertEqual(client2.calls["search"], 0)  # the miss is remembered for 7 days
+        _, _, client3 = resolve(r, apple, Checker(), state=state, now=NOW + 8 * cs.DAY_MS)
+        self.assertEqual(client3.calls["search"], 1)
+
+    def test_search_matches_feed_url_canonically(self):
+        r = art_roster()  # cc feed: https://example.com/cc.xml
+        url = cs.APPLE_SEARCH + cs.urllib.parse.urlencode(
+            {"media": "podcast", "entity": "podcast", "term": "Show cc", "country": "US", "limit": 25})
+        apple = FakeApple({101: MZ_OLD, 102: MZ_OLD, 77: MZ_NEW}, {url: [
+            {"collectionId": 55, "feedUrl": "https://other.example.com/cc.xml"},
+            {"collectionId": 77, "feedUrl": "http://EXAMPLE.com/cc.xml/?utm=x"}]})
+        res, state, _ = resolve(r, apple, Checker())
+        self.assertEqual(state["art"]["cc"]["appleId"], 77)
+        self.assertEqual((res["art"]["cc"], res["source"]["cc"]), (MZ_NEW, "apple"))
+        self.assertEqual(cs.canon_feed("HTTPS://Feeds.Example.com/a/?x=1"), cs.canon_feed("http://feeds.example.com/a"))
+
+    def test_failing_candidate_falls_through(self):
+        r = art_roster()
+        chk = Checker(bad={MZ_NEW, "https://cdn.example.com/aa-feed.jpg"})
+        res, state, _ = resolve(r, FakeApple({101: MZ_NEW, 102: MZ_OLD}), chk)
+        self.assertEqual((res["art"]["aa"], res["source"]["aa"]), (MZ_OLD, "roster"))
+        # the failed ones are not retried within a day
+        chk2 = Checker()
+        resolve(r, FakeApple({101: MZ_NEW, 102: MZ_OLD}), chk2, state=state, now=NOW + 3600_000)
+        self.assertNotIn(MZ_NEW, chk2.calls)
+
+    def test_carry_over_is_last_resort(self):
+        r = art_roster()
+        prev = {"cc": {"artUrl": "https://old.example.com/cc.jpg"}}
+        chk = Checker(bad={"https://cdn.example.com/cc-feed.jpg"})
+        res, _, _ = resolve(r, FakeApple({101: MZ_OLD, 102: MZ_OLD}), chk, prev=prev)
+        self.assertEqual((res["art"]["cc"], res["source"]["cc"]), ("https://old.example.com/cc.jpg", "carry"))
+
+    def test_unverifiable_show_emitted_empty_and_counted(self):
+        r = art_roster()
+        r["shows"][2]["artUrlPublisher"] = "https://img.example.com/cc-pub.jpg"  # the fixture feeds carry no cover
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.join(tmp, "r.json")
+            with open(rp, "w", encoding="utf-8") as fh:
+                json.dump(r, fh)
+            bad = {"https://img.example.com/bb.jpg"}
+            code = cs.run(rp, os.path.join(tmp, "out"), False, None, 20, prev_dir=os.path.join(tmp, "out"),
+                          fetcher=data.__getitem__, now_ms=NOW, log=logs.append,
+                          apple_get=lambda u: {"results": []}, verifier=lambda u: u not in bad, sleep=lambda s: None)
+            wrote = os.path.exists(os.path.join(tmp, "out", "manifest.json"))
+        # 1 of 3 empty is over 10 percent: the gate refuses both files (the show itself was kept, not dropped)
+        self.assertEqual(code, 1)
+        self.assertFalse(wrote)
+        self.assertTrue([x for x in logs if x.startswith("GATE FAIL en") and "no cover art" in x])
+        self.assertIn("ART MISSING bb", logs)
+        line = [x for x in logs if x.startswith("art en:")][0]
+        self.assertIn("3 shows, 2 with art", line)
+        self.assertIn("1 missing", line)
+        # the run summary counts them too
+        self.assertIn("ART MISSING total: 1 of 3 shows without a verified cover: bb", logs)
+
+    def test_ten_percent_gate(self):
+        ids = tuple("s%02d" % i for i in range(10))
+        r = roster(ids)
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        shows, _, _ = cs.collect(r, 20, NOW, fetcher=data.__getitem__, log=lambda *_: None)
+        snap = cs.snapshot_for(r, "en", shows, NOW)
+        snap["shows"][0]["artUrl"] = ""
+        self.assertEqual(cs.gate(snap, r, "en"), [])            # 1 of 10 = 10 percent: passes
+        snap["shows"][1]["artUrl"] = ""
+        self.assertTrue([e for e in cs.gate(snap, r, "en") if "cover art" in e])  # 2 of 10: fails
+
+    def test_state_round_trip_and_corrupt_recovery(self):
+        r = art_roster()
+        r["shows"][2]["artUrlPublisher"] = "https://img.example.com/cc-pub.jpg"  # the fixture feeds carry no cover
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = os.path.join(tmp, "r.json")
+            with open(rp, "w", encoding="utf-8") as fh:
+                json.dump(r, fh)
+            out = os.path.join(tmp, "out")
+
+            def go(chk, now):
+                code = cs.run(rp, out, False, None, 20, prev_dir=out, fetcher=data.__getitem__, now_ms=now,
+                              log=lambda *_: None, apple_get=FakeApple({101: MZ_NEW, 102: MZ_OLD}), verifier=chk,
+                              sleep=lambda s: None)
+                with open(os.path.join(out, "state.json"), encoding="utf-8") as fh:
+                    return code, json.load(fh)
+            c1 = Checker()
+            code, st = go(c1, NOW)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(c1.calls), 3)
+            self.assertEqual(st["art"]["aa"]["source"], "apple")
+            self.assertEqual(set(st["art"]["aa"]) >= {"url", "verifiedAt", "source", "appleId", "appleSearchedAt"}, True)
+            c2 = Checker()
+            go(c2, NOW + 3600_000)
+            self.assertEqual(c2.calls, [])  # the cache answers
+            with open(os.path.join(out, "state.json"), "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            c3 = Checker()
+            code, st = go(c3, NOW + 7200_000)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(c3.calls), 3)  # everything re-verified
+            self.assertIn("art", st)
+
+    def test_cache_prevents_repeat_requests_within_7_days(self):
+        r = art_roster()
+        apple = FakeApple({101: MZ_NEW, 102: MZ_OLD})
+        _, state, _ = resolve(r, apple, Checker())
+        c2 = Checker()
+        resolve(r, apple, c2, state=state, now=NOW + 6 * cs.DAY_MS - 1)
+        self.assertEqual(c2.calls, [])
+        c3 = Checker()
+        resolve(r, apple, c3, state=state, now=NOW + 7 * cs.DAY_MS)
+        self.assertEqual(len(c3.calls), 3)
+
+    def test_feed_cover_parsed(self):
+        it = '<itunes:image href="http://img.example.com/c.jpg"/>'
+        rss = "<image><url>https://img.example.com/r.jpg</url><title>T</title></image>"
+        self.assertEqual(cs.parse_feed(chan(it + rss))["image"], "http://img.example.com/c.jpg")
+        self.assertEqual(cs.parse_feed(chan(rss))["image"], "https://img.example.com/r.jpg")
+        broken = chan(rss + it + "<x>&nbsp;</x>")
+        self.assertEqual(cs.parse_feed(broken)["parser"], "rx")
+        self.assertEqual(cs.parse_feed(broken)["image"], "http://img.example.com/c.jpg")
+        fa = {}
+        r = roster(("aa",))
+        cs.collect(r, 20, NOW, fetcher=lambda u: chan(it), log=lambda *_: None, feed_art=fa)
+        self.assertEqual(fa, {"aa": "https://img.example.com/c.jpg"})  # upgraded to https
+
+    def test_art_fields_optional_mandatory_fields_required(self):
+        r = roster()
+        for k in ("artUrl", "link"):
+            r["shows"][0].pop(k, None)
+        self.assertEqual(cs.validate_roster(r), [])
+        for k in ("tier", "topicNote", "addedBy"):
+            r2 = copy.deepcopy(r); del r2["shows"][0][k]
+            self.assertTrue(cs.validate_roster(r2), k)
+
+
+TOOLS = os.path.join(os.path.dirname(ROOT), "App Market Submission", "_catalog_state", "tools")
+
+
+def _load_tool(name):
+    spec = importlib.util.spec_from_file_location(name + "_t", os.path.join(TOOLS, name + ".py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class ReleasePii(unittest.TestCase):
+    """Dec 10: the OEM release gate refused a seed whose episode title carried a glued handle."""
+
+    @unittest.skipUnless(os.path.exists(os.path.join(TOOLS, "pii_lib.py"))
+                         and os.path.exists(os.path.join(TOOLS, "gate_appning_aug17.py")), "release tools not on this machine")
+    def test_vendored_patterns_identical(self):
+        lib, g = _load_tool("pii_lib"), _load_tool("gate_appning_aug17")
+        self.assertEqual((cs.REL_PII.pattern, cs.REL_PII.flags), (lib.PII.pattern, lib.PII.flags))
+        self.assertEqual(cs.REL_ALLOW, lib.ALLOW)
+        self.assertEqual((cs.REL_EMAIL_RE.pattern, cs.REL_EMAIL_RE.flags), (g.EMAIL_RE.pattern, g.EMAIL_RE.flags))
+        self.assertEqual((cs.REL_PARTIAL_EMAIL_RE.pattern, cs.REL_PARTIAL_EMAIL_RE.flags),
+                         (g.PARTIAL_EMAIL_RE.pattern, g.PARTIAL_EMAIL_RE.flags))
+        self.assertEqual(cs.REL_REAL_TLDS, g.REAL_TLDS)
+        self.assertEqual(cs.REL_EMAIL_ALLOW_DOMAINS, g.EMAIL_ALLOW_DOMAINS)
+        self.assertEqual(cs.REL_EMAIL_ALLOW_EXACT, g.EMAIL_ALLOW_EXACT)
+        # same verdicts as the originals on a mixed sample
+        sample = "x ft.@guest a.b@gma c@d.com admin@soundica.app C:/Users/q https://h.example/@me BTS @ Seoul"
+        mine = set(cs.release_pii_hits(sample))
+        theirs = set(lib.scan_text(sample)) | g._emails_in(sample) | g._partial_emails_in(sample)
+        self.assertEqual(mine, theirs)
+        # the owner needles: same set (as digests), and each one is found in both encodings and
+        # missed when its case changes, exactly like the gate's byte search
+        self.assertEqual({(n[:2], len(n), hashlib.sha256(n).hexdigest()) for n in g.NEEDLES}, set(cs.REL_NEEDLES))
+        for n in g.NEEDLES:
+            k = cs.REL_NEEDLES.index((n[:2], len(n), hashlib.sha256(n).hexdigest()))
+            for body in (b"text " + n + b" text", ("text " + n.decode() + " text").encode("utf-16le")):
+                self.assertEqual(cs.needle_hits(body), ["needle#%d" % k])
+                self.assertTrue(cs.release_pii_hits_bytes(body))
+            self.assertEqual(cs.needle_hits(n.swapcase()), [])
+
+    def test_needle_in_episode_text_drops_row_and_fails_gate(self):
+        # "OneDrive" is one of the gate's needles (a product name, so it can be named here)
+        x = feed(item(title="Cloud news", guid="c1", url="https://cdn.example.com/c1.mp3",
+                      desc="Outages hit Outlook, Teams, OneDrive and more today.")
+                 + item(title="Other news", guid="c2", url="https://cdn.example.com/c2.mp3",
+                        desc="Phones and laptops this week, a long talk."))
+        dropped = []
+        e = cs.episodes_from_feed(cs.parse_feed(x), 20, NOW, dropped)
+        self.assertEqual([r["t"] for r in e], ["Other news"])
+        self.assertEqual(len(dropped), 1)
+        r = roster(("aa", "bb"))
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        shows, _, _ = cs.collect(r, 20, NOW, fetcher=data.__getitem__, log=lambda *_: None)
+        snap = cs.snapshot_for(r, "en", shows, NOW)
+        bad = copy.deepcopy(snap); bad["shows"][0]["episodes"][0]["d"] = "Sync with OneDrive tonight"
+        self.assertTrue([x for x in cs.gate(bad, r, "en") if "release-gate" in x])
+
+    def test_title_handles(self):
+        cases = {
+            "WayV live (ft. @some_artist)": "WayV live (ft. some_artist)",
+            "WayV live (ft.@some_artist)": "WayV live (ft. some_artist)",
+            "@kpopfan talks comebacks": "kpopfan talks comebacks",
+            "Thanks @guest_one! Part 2": "Thanks guest_one! Part 2",
+            "With @guest_two, @guest_three.": "With guest_two, guest_three.",
+            "Mail fan.mail@example.com now": "Mail now",
+            "BTS live in Seoul, part 2": "BTS live in Seoul, part 2",  # control: no "@", unchanged
+            "Live @ Seoul tonight": "Live @ Seoul tonight",            # control: a spaced "at" is not a handle
+        }
+        for raw, want in cases.items():
+            got = cs.clean_title(raw)
+            self.assertEqual(got, want, raw)
+            self.assertEqual(cs.release_pii_hits(got), [], raw)
+
+    def test_descriptions_remove_glued_and_partial(self):
+        d = cs.clean_desc("Our guest is ft.@some_artist this week, ask name@gma for more.")
+        self.assertEqual(cs.release_pii_hits(d), [], d)
+        self.assertNotIn("some_artist", d)
+
+    def test_show_title_and_publisher(self):
+        r = roster(("aa", "bb"))
+        r["shows"][0]["title"] = "Talk with @host_one"
+        r["shows"][0]["publisher"] = "Pub ft.@host_two"
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        shows, _, _ = cs.collect(r, 20, NOW, fetcher=data.__getitem__, log=lambda *_: None)
+        self.assertEqual((shows["aa"]["title"], shows["aa"]["publisher"]), ("Talk with host_one", "Pub ft. host_two"))
+        self.assertEqual(cs.gate(cs.snapshot_for(r, "en", shows, NOW), r, "en"), [])
+
+    def test_row_that_still_hits_is_dropped_and_guid_hashed(self):
+        x = feed(item(title="Bad audio", guid="1", url="https://cdn.example.com/u/ab@cd/a.mp3")
+                 + item(title="Good one", guid="777@podhost", url="https://cdn.example.com/b.mp3"))
+        dropped = []
+        e = cs.episodes_from_feed(cs.parse_feed(x), 20, NOW, dropped)
+        self.assertEqual([x["t"] for x in e], ["Good one"])
+        self.assertEqual(len(dropped), 1)
+        self.assertTrue(e[0]["g"].startswith("h:"))
+        self.assertEqual(cs.release_pii_hits(cs.to_bytes(e[0]).decode("utf-8")), [])
+
+    def test_gate_fails_on_any_release_hit(self):
+        r = roster(("aa", "bb"))
+        data = {s["feedUrl"]: feed(item(title="Ep of " + s["id"])) for s in r["shows"]}
+        shows, _, _ = cs.collect(r, 20, NOW, fetcher=data.__getitem__, log=lambda *_: None)
+        snap = cs.snapshot_for(r, "en", shows, NOW)
+        self.assertEqual(cs.gate(snap, r, "en"), [])  # control
+        for field in ("t", "g"):
+            bad = copy.deepcopy(snap); bad["shows"][0]["episodes"][0][field] = "Guest ft.@someone"
+            self.assertTrue([x for x in cs.gate(bad, r, "en") if "release-gate" in x], field)
+        bad = copy.deepcopy(snap); bad["shows"][0]["link"] = "https://x.example/me@home"
+        self.assertTrue([x for x in cs.gate(bad, r, "en") if "release-gate" in x])
+
+    def test_scan_is_linear_on_long_words(self):
+        import time as _t
+        t0 = _t.time()
+        cs.release_pii_hits("x" * 300_000 + " a@b")
+        self.assertLess(_t.time() - t0, 2.0)
 
 
 if __name__ == "__main__":
