@@ -12,10 +12,10 @@
       "close-the-door",
       "hiduplah-indonesia-maya",
       "helmy-yahya-bicara",
-      "ngobrol-sore-semaunya",
       "kekoreaan",
       "drakor-class",
       "mmm-marah-marah-mulu",
+      "ngobrol-sore-semaunya",
       "podcast-bercanda",
       "podkalhi",
       "diskotek",
@@ -174,21 +174,6 @@
       "addedBy": "harvest"
     },
     {
-      "id": "ngobrol-sore-semaunya",
-      "title": "Ngobrol Sore Semaunya",
-      "publisher": "CXO Media",
-      "lang": "id",
-      "feedUrl": "https://anchor.fm/s/29279ba0/podcast/rss",
-      "link": "https://www.cxomedia.id/",
-      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts122/v4/81/69/75/816975be-0af1-8bdd-44f9-18aa5bd67703/mza_2306394790357257423.jpg/600x600bb.jpg",
-      "appleId": 1526729635,
-      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded/6804616/6804616-1658388168189-26524aff9d713.jpg",
-      "tier": 2,
-      "topicNote": "CXO Media talk hosted by Putri Tanjung with actors, creators and public figures (Nicholas Saputra, Tasya Farasya)",
-      "verified": "2026-12-10",
-      "addedBy": "harvest"
-    },
-    {
       "id": "kekoreaan",
       "title": "KEKOREAAN",
       "publisher": "Ron + Dita",
@@ -233,6 +218,22 @@
       "topicNote": "Gen Z satire comedy talk on dating, work culture and TikTok logic",
       "verified": "2026-12-10",
       "addedBy": "harvest"
+    },
+    {
+      "id": "ngobrol-sore-semaunya",
+      "title": "Ngobrol Sore Semaunya",
+      "publisher": "CXO Media",
+      "lang": "id",
+      "feedUrl": "https://anchor.fm/s/29279ba0/podcast/rss",
+      "link": "https://www.cxomedia.id/",
+      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts122/v4/81/69/75/816975be-0af1-8bdd-44f9-18aa5bd67703/mza_2306394790357257423.jpg/600x600bb.jpg",
+      "appleId": 1526729635,
+      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded/6804616/6804616-1658388168189-26524aff9d713.jpg",
+      "tier": 4,
+      "topicNote": "CXO Media talk hosted by Putri Tanjung with actors, creators and public figures (Nicholas Saputra, Tasya Farasya)",
+      "verified": "2026-12-10",
+      "addedBy": "harvest",
+      "dormant": true
     },
     {
       "id": "podcast-bercanda",

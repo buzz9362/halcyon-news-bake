@@ -7,8 +7,8 @@
     "vi": [
       "tam-sai-gon",
       "tap-chi-am-nhac",
-      "nghe-noi-la",
       "tap-chi-van-hoa",
+      "nghe-noi-la",
       "have-a-sip",
       "interview-pick-with",
       "bot-story-hub",
@@ -58,21 +58,6 @@
       "addedBy": "harvest"
     },
     {
-      "id": "nghe-noi-la",
-      "title": "Nghe Nói Là",
-      "publisher": "cốm và châu",
-      "lang": "vi",
-      "feedUrl": "https://anchor.fm/s/568393b0/podcast/rss",
-      "link": "https://podcasters.spotify.com/pod/show/nghe-noi-la",
-      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts122/v4/8c/cc/1c/8ccc1c3d-6d19-a81b-a820-d2a0783d4a3f/mza_7451097005336305986.jpg/600x600bb.jpg",
-      "appleId": 1562799824,
-      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded_nologo/14414636/14414636-1654428049834-099d421a1da15.jpg",
-      "tier": 2,
-      "topicNote": "Two creators' comedy chat on trending topics, music and pop culture (chart Society and Culture #62)",
-      "verified": "2026-12-10",
-      "addedBy": "harvest"
-    },
-    {
       "id": "tap-chi-van-hoa",
       "title": "Tạp chí Văn Hóa",
       "publisher": "RFI Tiếng Việt",
@@ -86,6 +71,22 @@
       "topicNote": "Arts and culture magazine: film directors, singers, music contests, mixed with travel and food",
       "verified": "2026-12-10",
       "addedBy": "harvest"
+    },
+    {
+      "id": "nghe-noi-la",
+      "title": "Nghe Nói Là",
+      "publisher": "cốm và châu",
+      "lang": "vi",
+      "feedUrl": "https://anchor.fm/s/568393b0/podcast/rss",
+      "link": "https://podcasters.spotify.com/pod/show/nghe-noi-la",
+      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts122/v4/8c/cc/1c/8ccc1c3d-6d19-a81b-a820-d2a0783d4a3f/mza_7451097005336305986.jpg/600x600bb.jpg",
+      "appleId": 1562799824,
+      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded_nologo/14414636/14414636-1654428049834-099d421a1da15.jpg",
+      "tier": 4,
+      "topicNote": "Two creators' comedy chat on trending topics, music and pop culture (chart Society and Culture #62)",
+      "verified": "2026-12-10",
+      "addedBy": "harvest",
+      "dormant": true
     },
     {
       "id": "have-a-sip",

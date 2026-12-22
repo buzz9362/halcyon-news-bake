@@ -321,12 +321,12 @@
       "tap-chi-kinh-te",
       "5-phut-chuyen-thi-truong",
       "tam-su-tai-chinh",
-      "neo-invest-kien-thuc-chung-khoan",
-      "tien-dau-roi",
       "business-insights",
       "vietnam-innovators-tieng-viet",
       "radio-dau-tu-khach-san",
+      "neo-invest-kien-thuc-chung-khoan",
       "me-dau-tu-meinvest",
+      "tien-dau-roi",
       "bloomberg-surveillance",
       "prof-g-markets",
       "wsj-minute-briefing",
@@ -3121,36 +3121,6 @@
       "addedBy": "harvest"
     },
     {
-      "id": "neo-invest-kien-thuc-chung-khoan",
-      "title": "NEO Invest: Kiến thức chứng khoán",
-      "publisher": "VPBank Securities (VPBankS)",
-      "lang": "vi",
-      "feedUrl": "https://neoinvest-audio.web.app/feed.xml",
-      "link": "https://www.vpbanks.com.vn/trung-tam-kien-thuc",
-      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/50/f3/c3/50f3c332-ca17-4653-6abe-cc2f9f5ff5f6/mza_9619855039757291811.jpg/600x600bb.jpg",
-      "appleId": 6817458434,
-      "artUrlPublisher": "https://neoinvest-audio.web.app/cover.jpg",
-      "tier": 2,
-      "topicNote": "VPBankS stock market basics for new investors",
-      "verified": "2026-12-10",
-      "addedBy": "harvest"
-    },
-    {
-      "id": "tien-dau-roi",
-      "title": "Tiền đâu rồi",
-      "publisher": "Tiền đâu rồi",
-      "lang": "vi",
-      "feedUrl": "https://anchor.fm/s/1119d35d4/podcast/rss",
-      "link": "https://podcasters.spotify.com/pod/show/unganh8",
-      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/81/01/e4/8101e475-e5ed-b17e-56f8-220bcb2db5b3/mza_1781921643651142632.jpg/600x600bb.jpg",
-      "appleId": 1894460521,
-      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/staging/podcast_uploaded_nologo/45804829/45804829-1776504019415-cdc2b98145cc4.jpg",
-      "tier": 2,
-      "topicNote": "Money psychology for working people",
-      "verified": "2026-12-10",
-      "addedBy": "harvest"
-    },
-    {
       "id": "business-insights",
       "title": "Business Insights",
       "publisher": "VIETSUCCESS",
@@ -3196,6 +3166,22 @@
       "addedBy": "harvest"
     },
     {
+      "id": "neo-invest-kien-thuc-chung-khoan",
+      "title": "NEO Invest: Kiến thức chứng khoán",
+      "publisher": "VPBank Securities (VPBankS)",
+      "lang": "vi",
+      "feedUrl": "https://neoinvest-audio.web.app/feed.xml",
+      "link": "https://www.vpbanks.com.vn/trung-tam-kien-thuc",
+      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/50/f3/c3/50f3c332-ca17-4653-6abe-cc2f9f5ff5f6/mza_9619855039757291811.jpg/600x600bb.jpg",
+      "appleId": 6817458434,
+      "artUrlPublisher": "https://neoinvest-audio.web.app/cover.jpg",
+      "tier": 4,
+      "topicNote": "VPBankS stock market basics for new investors",
+      "verified": "2026-12-10",
+      "addedBy": "harvest",
+      "dormant": true
+    },
+    {
       "id": "me-dau-tu-meinvest",
       "title": "Mê Đầu Tư - MEINVEST",
       "publisher": "Tô Triều",
@@ -3205,10 +3191,27 @@
       "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/7f/43/76/7f43766d-9163-35b9-490d-b1c9e2b8a0be/mza_14107383450511817740.jpg/600x600bb.jpg",
       "appleId": 1493350953,
       "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/staging/podcast_uploaded_nologo/2937782/2937782-1727069133981-3f3d15cfadb8.jpg",
-      "tier": 3,
+      "tier": 4,
       "topicNote": "Gold, Bitcoin and investing",
       "verified": "2026-12-10",
-      "addedBy": "harvest"
+      "addedBy": "harvest",
+      "dormant": true
+    },
+    {
+      "id": "tien-dau-roi",
+      "title": "Tiền đâu rồi",
+      "publisher": "Tiền đâu rồi",
+      "lang": "vi",
+      "feedUrl": "https://anchor.fm/s/1119d35d4/podcast/rss",
+      "link": "https://podcasters.spotify.com/pod/show/unganh8",
+      "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/81/01/e4/8101e475-e5ed-b17e-56f8-220bcb2db5b3/mza_1781921643651142632.jpg/600x600bb.jpg",
+      "appleId": 1894460521,
+      "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/staging/podcast_uploaded_nologo/45804829/45804829-1776504019415-cdc2b98145cc4.jpg",
+      "tier": 4,
+      "topicNote": "Money psychology for working people",
+      "verified": "2026-12-10",
+      "addedBy": "harvest",
+      "dormant": true
     },
     {
       "id": "cuap-cuap-cuan",
@@ -3250,10 +3253,11 @@
       "artUrl": "https://is1-ssl.mzstatic.com/image/thumb/Podcasts114/v4/ef/96/f2/ef96f246-63d6-e937-cea0-250fd099bc91/mza_5429803479762437122.jpg/600x600bb.jpg",
       "appleId": 1558025726,
       "artUrlPublisher": "https://d3t3ozftmdmh3i.cloudfront.net/production/podcast_uploaded/5949122/5949122-1615332547042-dbe7601a8777c.jpg",
-      "tier": 3,
+      "tier": 4,
       "topicNote": "Business and entrepreneurship stories",
       "verified": "2026-12-10",
-      "addedBy": "harvest"
+      "addedBy": "harvest",
+      "dormant": true
     },
     {
       "id": "uang-bicara",
