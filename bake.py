@@ -28,6 +28,7 @@ import sys
 import time
 import traceback
 import unicodedata
+from html.entities import name2codepoint
 from io import BytesIO
 from typing import Any
 
@@ -153,8 +154,8 @@ MAX_NEW_HINDI_BAKES = 80     # Hindi gets a higher cap: the Amar Ujala feed rota
 # limits let one run bake, so a window-only manifest stalled at the ~10 newest
 # confirmed ids forever (tickerly vi/de/fr/it/hi sat at 8-12 items while the live
 # feed had 60). Previously-manifested items are carried forward — their MP3s are in
-# R2 by construction (a manifest never lists an un-baked id and MP3s are never
-# deleted) — until they age out or the cap trims them.
+# R2 by construction (a manifest never lists an un-baked id and the bucket keeps an
+# MP3 for 14 days) — until they age out or the cap trims them.
 CARRY_MAX_AGE_MS = 72 * 3600 * 1000  # carried items older than 72h drop off
 MAX_MANIFEST_ITEMS = 80              # newest-first cap on the merged manifest
 CARRY_SOURCE_CAP = max(10, MAX_MANIFEST_ITEMS // 4)  # r1116 CN-04: one outlet's share of the carry-forward
@@ -434,6 +435,23 @@ RETEXT_APPS = {"anime", "kpop", "circuitly", "bollywood", "tickerly", "tropic"}
 RETEXT_MAX_PER_PASS = 5   # Sep 24 2026: 30 made a pass take hours and starved fresh bakes
 RETEXT_TTL_MS = 7 * 24 * 3600 * 1000   # 5/pass needs more passes; auto-terminates when done
 _retext_cut: dict = {}
+# Dec 24 2026: every one-time mode has a fixed last day, and past it the mode is over for good. The R2
+# bucket deletes EVERY object 14 days after it was written (its rule "expire-old-news-audio", all
+# prefixes), the _retext/ markers included. A missing marker read as "first pass of this mode", so the
+# finished modes set a new cutover and ran again: r6 and r9 on Dec 17 2026, r7 and r8 on Dec 19, all of
+# them a multiple of 14 days after their first start. A new mode needs its tag and last day here; a tag
+# that is not listed never starts.
+RETEXT_LAST_DAY = {
+    "r6-2026-09-24": "2026-10-01",
+    "r7-2026-09-26": "2026-10-03",
+    "r8-2026-09-26": "2026-10-03",
+    "r9-2026-10-08": "2026-10-15",
+}
+
+def retext_is_over(tag: str) -> bool:
+    """True after the last day (UTC) of the mode [tag], whatever R2 holds."""
+    last = RETEXT_LAST_DAY.get(tag)
+    return last is None or time.strftime("%Y-%m-%d", time.gmtime()) > last
 
 # Sep 26 2026 (r7, P1 pronunciation round): a TARGETED re-voice for the K-pop, tropic and
 # anime manifests. The ids file lists, per manifest, the stories whose spoken text changes
@@ -509,6 +527,9 @@ def retext_cutover_ms(tag: str = RETEXT_TAG) -> int | None:
     if tag in _retext_cut:
         return _retext_cut[tag]
     cut = None
+    if retext_is_over(tag):   # no R2 read and no new marker
+        _retext_cut[tag] = cut
+        return cut
     key = f"_retext/{tag}.json"
     try:
         try:
@@ -549,7 +570,7 @@ def upload(key: str, data: bytes) -> None:
 
 # ---------- r1010 N2-3: id-to-link collision guard (interim) ---------------
 # The MP3 key is sha256(id)[:32] and the id is the worker's rss_<djb2_32(link)>, one global key space
-# shared by every app and language, and MP3s are never deleted. When a NEW story's id equals an older
+# shared by every app and language, and the bucket keeps an MP3 for 14 days. When a NEW story's id equals an older
 # story's id (a 32-bit hash collision), r2_exists() says "already baked" and the car would play the
 # OLD story's audio under the new title. The id scheme stays (changing it needs an app change), so the
 # baker keeps a bounded id -> link index in R2 and keeps a story whose id already maps to a DIFFERENT
@@ -626,11 +647,29 @@ def save_id_index() -> None:
 _HTML_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
+# Dec 24 2026: every named character code of HTML 4 (252 names) plus apos, the apps' HtmlEntities.kt.
+# Until then clean_text knew four codes and decode_entities 73, and any other one ("&euro;", "&zwnj;",
+# "&iquest;") was voiced and shown as raw text. Every kind of space is a plain space, the invisible ones
+# are nothing, and what is no name of a character ("AT&T;", "&TEAM;") stays as written.
+_ENTITY = {n: chr(c) for n, c in name2codepoint.items()}
+_ENTITY.update({"nbsp": " ", "ensp": " ", "emsp": " ", "thinsp": " ", "apos": "'",
+                "zwnj": "", "zwj": "", "lrm": "", "rlm": "", "shy": ""})
+_ENTITY_DOUBLE = re.compile(r"&amp;(#[xX]?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);")
+_ENTITY_CODE = re.compile(r"&(?:#([0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]{1,8}));")
+
+def _entity_char(m: re.Match) -> str:
+    raw = m.group(1)
+    if raw is None:
+        return _ENTITY.get(m.group(2), m.group(0))
+    code = int(raw[1:], 16) if raw[0] in "xX" else int(raw)
+    return chr(code) if 1 <= code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else m.group(0)
+
 def clean_text(t: str) -> str:
+    # Order, the same as BakedHeadlineCut.cleanText in the apps: tags out, "&amp;code;" to "&code;", numbers and names decoded in one pass, white space collapsed, ends trimmed.
     t = _HTML_RE.sub(" ", t or "")
-    t = t.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'")
-    t = _WS_RE.sub(" ", t).strip()
-    return t
+    if "&" in t:
+        t = _ENTITY_CODE.sub(_entity_char, _ENTITY_DOUBLE.sub(r"&\1;", t))
+    return _WS_RE.sub(" ", t).strip()
 
 # ---------- Social residue (Sep 26 2026, SX): the apps' SocialResidue.kt, mirrored ----------
 # Owner, Sep 26 (Appning car, KPop Today): "LE SSERAFIM's Chaewon | @_chaechae_1/Instagram" was
@@ -1039,9 +1078,10 @@ def fq_tokens(s: str) -> list:
     return out
 
 # -- BAKER-2: TextUtils.decodeEntities (the apps' one entity decoder) --
-_DE_DOUBLE = re.compile(r"&amp;(#x?[0-9a-fA-F]+|[a-zA-Z]+);")
-_DE_NUMERIC = re.compile(r"&#(x?[0-9a-fA-F]+);")
-_DE_NAMED = re.compile(r"&([a-zA-Z]+);")
+# Dec 24 2026: a name can hold digits (frac12, sup2), "&#X27;" counts as a number, and a name in neither
+# list below is looked up in _ENTITY (see clean_text), as the apps do.
+_DE_NUMERIC = re.compile(r"&#([xX]?[0-9a-fA-F]+);")
+_DE_NAMED = re.compile(r"&([a-zA-Z][a-zA-Z0-9]{1,8});")
 _DE_INVISIBLES = re.compile("[​-‍  ﻿]")
 _DE_LATIN1 = {
     "aacute": "á", "agrave": "à", "acirc": "â", "atilde": "ã", "auml": "ä", "aring": "å",
@@ -1056,7 +1096,8 @@ _DE_LATIN1 = {
     "Ugrave": "Ù", "Ucirc": "Û", "Uuml": "Ü", "Yacute": "Ý", "laquo": "«", "raquo": "»",
 }
 _DE_BASIC = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'", "nbsp": " ", "hellip": "...",
-             "mdash": ", ", "ndash": ", ", "lsquo": "'", "rsquo": "'", "ldquo": '"', "rdquo": '"'}
+             "mdash": ", ", "ndash": ", ", "lsquo": "'", "rsquo": "'", "ldquo": '"', "rdquo": '"',
+             "sbquo": "'", "bdquo": '"'}
 
 def _de_numeric(m: re.Match) -> str:
     raw = m.group(1)
@@ -1071,7 +1112,7 @@ def _de_numeric(m: re.Match) -> str:
 
 def _de_named(m: re.Match) -> str:
     name = m.group(1)
-    return _DE_LATIN1.get(name) or _DE_BASIC.get(name.lower(), m.group(0))
+    return _DE_LATIN1.get(name) or _DE_BASIC.get(name.lower()) or _ENTITY.get(name, m.group(0))
 
 def decode_entities(text: str) -> str:
     """TextUtils.decodeEntities: a double-encoded entity ("&amp;apos;", VietnamNet titles) is one
@@ -1080,7 +1121,7 @@ def decode_entities(text: str) -> str:
         return text
     out = text
     if "&amp;" in out:
-        out = _DE_DOUBLE.sub(r"&\1;", out)
+        out = _ENTITY_DOUBLE.sub(r"&\1;", out)
     out = _DE_NUMERIC.sub(_de_numeric, out)
     out = _DE_NAMED.sub(_de_named, out)
     return _DE_INVISIBLES.sub("", out)

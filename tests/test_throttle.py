@@ -36,6 +36,9 @@ def _load_bake():
 os.chdir(ROOT)
 bake = _load_bake()
 
+# Dec 24 2026: the one-time re-voice modes are over (bake.RETEXT_LAST_DAY). The tests of that machinery
+# move their last day to the far future; test_retired_modes.py runs with the real dates.
+MODES_ON = {t: "2999-12-31" for t in ("r6-2026-09-24", "r7-2026-09-26", "r8-2026-09-26", "r9-2026-10-08")}
 OLD_MP3 = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone.utc)
 MSG_429 = "429 (Too Many Requests) from TTS API. Probable cause: Unknown"
 STORY_RE = re.compile(r"Story (\S+) ")
@@ -119,7 +122,7 @@ class World:
                                    "tld": "us", "phonetics": n})
         self.requests = FakeRequests(feeds)
 
-    def run(self, tts, revoice_apps=()):
+    def run(self, tts, revoice_apps=(), last_day=MODES_ON):
         bake._STARVED.clear()
         bake._retext_cut.clear()
         out = io.StringIO()
@@ -130,6 +133,7 @@ class World:
                 mock.patch.object(bake, "MANIFESTS", self.manifests), \
                 mock.patch.object(bake, "FORCE_APP", ""), \
                 mock.patch.object(bake, "RETEXT_APPS", set(revoice_apps)), \
+                mock.patch.object(bake, "RETEXT_LAST_DAY", last_day, create=True), \
                 mock.patch.object(bake, "retext_targeted", return_value={}), \
                 mock.patch.object(bake, "SOUNDICA_FM_COMPONENTS", {}), \
                 contextlib.redirect_stdout(out):

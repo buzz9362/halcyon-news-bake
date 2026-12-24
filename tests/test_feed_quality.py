@@ -135,7 +135,8 @@ class Entities(unittest.TestCase):
     def test_the_voiced_title_has_no_entity_name(self):
         raw = {"id": "rss_vnn", "title": "MC dẫn &amp;apos;Vì bạn xứng đáng&amp;apos; thay MC Quyền Linh",
                "summary": "Chương trình có MC mới từ tuần này.", "source": "VietnamNet Giải trí"}
-        self.assertIn("&apos;", bake.text_for(raw))   # control: clean_text alone leaves "&apos;"
+        self.assertIn("&apos;", raw["title"].replace("&amp;", "&"))   # control: clean_text before Dec 24 2026 left "&apos;"
+        self.assertNotIn("&", bake.text_for(raw))   # Dec 24 2026: clean_text alone decodes it too
         voiced = bake.text_for(bake.sanitize_article(raw))
         self.assertNotIn("&", voiced)
         self.assertIn("'Vì bạn xứng đáng'", voiced)
@@ -379,6 +380,7 @@ def run(w, tts):
             mock.patch.object(bake, "MANIFESTS", w.manifests),
             mock.patch.object(bake, "FORCE_APP", ""),
             mock.patch.object(bake, "RETEXT_APPS", set()),
+            mock.patch.object(bake, "RETEXT_LAST_DAY", tt.MODES_ON, create=True),
             mock.patch.object(bake, "retext_targeted", return_value={}),
             mock.patch.object(bake, "retext_priority", lambda: {}, create=True),
             mock.patch.object(bake, "SOUNDICA_FM_COMPONENTS", {}),
@@ -566,7 +568,7 @@ class AppParity(unittest.TestCase):
             # by test_tv_listing.py); everything else in the file stays shared by all 8 apps.
             s = s.replace("    if (isTvListingTitle(t)) return true\n", "")
             s = re.sub(r"// r1010 N2-6 \(deferred item 1\).*?\ninternal fun isTvListingTitle\(.*?\n}\n\n", "", s, flags=re.S)
-            return re.sub(r"\bcom\.[a-z]+\.[a-z]+(?:\.[a-z]+)?\.data\b", "PKG.data", re.sub(r"^package .*$", "", s, flags=re.M))
+            return re.sub(r"\bcom\.[a-z]+\.[a-z]+(?:\.[a-z]+)?\.(data|util)\b", r"PKG.\1", re.sub(r"^package .*$", "", s, flags=re.M))
         base = norm(self.feed_quality(NEWS_APPS[0]))
         for app in NEWS_APPS[1:]:
             self.assertEqual(base, norm(self.feed_quality(app)), app)

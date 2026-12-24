@@ -42,6 +42,7 @@ def run(w, tts, entries=(), retext_ids=(), revoice_apps=(), cap=None):
             mock.patch.object(bake, "MANIFESTS", w.manifests),
             mock.patch.object(bake, "FORCE_APP", ""),
             mock.patch.object(bake, "RETEXT_APPS", set(revoice_apps)),
+            mock.patch.object(bake, "RETEXT_LAST_DAY", tt.MODES_ON, create=True),
             mock.patch.object(bake, "retext_targeted", return_value={}),
             mock.patch.object(bake, "SOUNDICA_FM_COMPONENTS", {}),
             mock.patch.object(bake, "retext_priority", lambda: pr, create=True),
